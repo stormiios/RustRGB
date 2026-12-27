@@ -123,6 +123,303 @@ impl Drop for Ambience {
         self.0.source.stop();
     }
 }
+
+/// Screen capture stays on the same I/O worker. Only exact per-device RGB vectors
+/// leave this function, never pixels or captures. Current physical rate is capped
+/// independently of the requested target until owner-present acceptance.
+type SpatialVectors = [Option<Vec<[u8; 3]>>; 2];
+trait SpatialSource {
+    fn sample_vectors(
+        &mut self,
+        plan: &super::SpatialPlan,
+        brightness: u8,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Option<SpatialVectors>>;
+    fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()>;
+}
+impl SpatialSource for PrimaryCapture {
+    fn sample_vectors(
+        &mut self,
+        plan: &super::SpatialPlan,
+        brightness: u8,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Option<SpatialVectors>> {
+        let Some(frame) = self.sample(cancelled).map_err(capture_error)? else {
+            return Ok(None);
+        };
+        let out =
+            sample_spatial_pixels(plan, frame.pixels(), WIDTH, HEIGHT, brightness, cancelled)?;
+        drop(frame);
+        check(cancelled)?;
+        Ok(Some(out))
+    }
+    fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        self.guard_write(cancelled).map_err(capture_error)
+    }
+}
+fn sample_spatial_pixels(
+    plan: &super::SpatialPlan,
+    pixels: &[[u8; 3]],
+    width: usize,
+    height: usize,
+    brightness: u8,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<SpatialVectors> {
+    let mut out = std::array::from_fn(|_| None);
+    for d in &plan.devices {
+        check(cancelled)?;
+        if d.slot >= 2 || out[d.slot].is_some() {
+            return Err(Error::other("Unexpected spatial slot"));
+        }
+        let colors = ambience_color::sample_leds(
+            pixels,
+            width,
+            height,
+            d.transform,
+            &d.positions,
+            ambience_color::SampleOptions {
+                brightness,
+                saturation: 100,
+                black_bars: true,
+                radius: 0.035,
+            },
+        )
+        .map_err(|e| Error::other(format!("Spatial sample failed: {e:?}")))?;
+        out[d.slot] = Some(colors);
+    }
+    Ok(out)
+}
+struct SpatialRuntime<S> {
+    source: S,
+    plan: super::SpatialPlan,
+    smoother: [Vec<Smoother>; 2],
+    interval: Duration,
+    next: Instant,
+    last: Option<Instant>,
+}
+impl<S: SpatialSource> SpatialRuntime<S> {
+    fn new(source: S, plan: super::SpatialPlan, now: Instant) -> Self {
+        let fps = plan.fps.min(super::SPATIAL_SAFE_RATE_CAP).max(1);
+        let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(fps as u64));
+        let smoother = std::array::from_fn(|slot| {
+            plan.devices
+                .iter()
+                .find(|d| d.slot == slot)
+                .map_or_else(Vec::new, |d| {
+                    (0..d.positions.len())
+                        .map(|_| Smoother::default())
+                        .collect()
+                })
+        });
+        Self {
+            source,
+            plan,
+            smoother,
+            interval,
+            next: now,
+            last: None,
+        }
+    }
+    fn step(
+        &mut self,
+        brightness: u8,
+        now: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Option<SpatialVectors>> {
+        check(cancelled)?;
+        if now < self.next {
+            return Ok(None);
+        }
+        self.next = now + self.interval;
+        let Some(mut targets) = self
+            .source
+            .sample_vectors(&self.plan, brightness, cancelled)?
+        else {
+            check(cancelled)?;
+            return Ok(None);
+        };
+        check(cancelled)?;
+        self.guard(cancelled)?;
+        // Validate every vector before updating smoothing or returning any output.
+        for (slot, target) in targets.iter().enumerate() {
+            if self.smoother[slot].is_empty() {
+                if target.is_some() {
+                    return Err(Error::other("Unexpected spatial vector"));
+                }
+            } else if target
+                .as_ref()
+                .is_none_or(|v| v.len() != self.smoother[slot].len())
+            {
+                return Err(Error::other("Spatial sample count changed"));
+            }
+        }
+        let dt = self
+            .last
+            .map_or(self.interval, |prev| now.saturating_duration_since(prev));
+        for (slot, target) in targets.iter_mut().enumerate() {
+            if let Some(colors) = target {
+                for (color, smoother) in colors.iter_mut().zip(self.smoother[slot].iter_mut()) {
+                    *color = smoother.update(*color, dt);
+                }
+            }
+        }
+        check(cancelled)?;
+        self.last = Some(now);
+        Ok(Some(targets))
+    }
+    fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        check(cancelled)?;
+        self.source.guard(cancelled)?;
+        check(cancelled)
+    }
+}
+pub(crate) struct SpatialAmbience(SpatialRuntime<PrimaryCapture>);
+impl SpatialAmbience {
+    pub(crate) fn start(
+        plan: super::SpatialPlan,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        check(cancelled)?;
+        let capture = PrimaryCapture::start(true, cancelled).map_err(capture_error)?;
+        Ok(Self(SpatialRuntime::new(capture, plan, Instant::now())))
+    }
+    pub(crate) fn step(
+        &mut self,
+        brightness: u8,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<Option<SpatialVectors>> {
+        self.0.step(brightness, Instant::now(), cancelled)
+    }
+    pub(crate) fn guard_write(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+        self.0.guard(cancelled)
+    }
+}
+impl Drop for SpatialAmbience {
+    fn drop(&mut self) {
+        self.0.source.stop();
+    }
+}
+#[cfg(test)]
+mod spatial_runtime_tests {
+    use super::*;
+    use crate::{DeviceTransform, LedPosition, SpatialDevice, SpatialPlan};
+    use std::cell::Cell;
+    struct TestSource<'a> {
+        cancel: Option<&'a Cell<bool>>,
+        guard_ok: bool,
+        malformed: bool,
+        calls: usize,
+    }
+    impl SpatialSource for TestSource<'_> {
+        fn sample_vectors(
+            &mut self,
+            plan: &SpatialPlan,
+            brightness: u8,
+            cancelled: &impl Fn() -> bool,
+        ) -> io::Result<Option<SpatialVectors>> {
+            self.calls += 1;
+            let pixels: Vec<[u8; 3]> = (0..64 * 36)
+                .map(|i| {
+                    if i % 64 < 32 {
+                        [255, 0, 0]
+                    } else {
+                        [0, 0, 255]
+                    }
+                })
+                .collect();
+            let mut v = sample_spatial_pixels(plan, &pixels, 64, 36, brightness, cancelled)?;
+            if self.malformed {
+                v[1] = Some(vec![[0, 0, 0]]);
+            }
+            if let Some(c) = self.cancel {
+                c.set(true);
+            }
+            Ok(Some(v))
+        }
+        fn guard(&mut self, _: &impl Fn() -> bool) -> io::Result<()> {
+            if self.guard_ok {
+                Ok(())
+            } else {
+                Err(Error::other("session invalid"))
+            }
+        }
+    }
+    fn plan() -> SpatialPlan {
+        SpatialPlan {
+            fps: 30,
+            devices: vec![SpatialDevice {
+                slot: 0,
+                transform: DeviceTransform {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    width: 1.,
+                    height: 1.,
+                    rotation_deg: 0.,
+                },
+                positions: vec![
+                    LedPosition { x: 0.2, y: 0.5 },
+                    LedPosition { x: 0.8, y: 0.5 },
+                ],
+                geometry_id: "fixture-only".into(),
+                calibrated: true,
+            }],
+        }
+    }
+    #[test]
+    fn spatial_runtime_distinct_vectors_and_cap() {
+        let now = Instant::now();
+        let mut r = SpatialRuntime::new(
+            TestSource {
+                cancel: None,
+                guard_ok: true,
+                malformed: false,
+                calls: 0,
+            },
+            plan(),
+            now,
+        );
+        let out = r.step(50, now, &|| false).unwrap().unwrap();
+        let colors = out[0].as_ref().unwrap();
+        assert!(colors[0][0] > colors[0][2] && colors[1][2] > colors[1][0]);
+        assert!(out[1].is_none());
+        assert!(
+            r.step(50, now + Duration::from_millis(199), &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(r.source.calls, 1);
+    }
+    #[test]
+    fn spatial_runtime_cancellation_session_and_malformed_frame_fail_closed() {
+        let now = Instant::now();
+        let c = Cell::new(false);
+        let mut r = SpatialRuntime::new(
+            TestSource {
+                cancel: Some(&c),
+                guard_ok: true,
+                malformed: false,
+                calls: 0,
+            },
+            plan(),
+            now,
+        );
+        assert!(r.step(50, now, &|| c.get()).is_err());
+        assert!(r.guard(&|| c.get()).is_err());
+        for (guard_ok, malformed) in [(false, false), (true, true)] {
+            let mut r = SpatialRuntime::new(
+                TestSource {
+                    cancel: None,
+                    guard_ok,
+                    malformed,
+                    calls: 0,
+                },
+                plan(),
+                now,
+            );
+            assert!(r.step(50, now, &|| false).is_err());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

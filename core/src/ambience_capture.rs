@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ffi::c_void,
     marker::PhantomData,
     mem::{size_of, zeroed},
@@ -7,12 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{BOOL, POINT},
+    Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::*,
     System::{
+        LibraryLoader::GetModuleHandleW,
         RemoteDesktop::{
-            ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTSActive, WTSConnectState,
-            WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
+            NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTSActive,
+            WTSConnectState, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+            WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+            WTSUnRegisterSessionNotification,
         },
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW,
@@ -20,14 +24,22 @@ use windows_sys::Win32::{
         },
         Threading::{GetCurrentProcessId, GetCurrentThreadId},
     },
-    UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
+    UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GetWindowLongPtrW, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SetWindowLongPtrW, UnregisterClassW, WM_CLOSE, WM_DISPLAYCHANGE, WM_ENDSESSION,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
+    },
 };
 
 pub(crate) const WIDTH: usize = 64;
 pub(crate) const HEIGHT: usize = 36;
 pub(crate) const PIXELS: usize = WIDTH * HEIGHT;
 const BYTES: usize = PIXELS * 4;
-const INTERVAL: Duration = Duration::from_millis(100);
+// Hard cap; runtime may request a slower 15–30 fps cadence. Round up so
+// no consecutive capture starts can exceed 30 frames per second.
+const MAX_FPS: u64 = 30;
+const INTERVAL: Duration = Duration::from_nanos(1_000_000_000u64.div_ceil(MAX_FPS));
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum CaptureError {
@@ -36,6 +48,7 @@ pub(crate) enum CaptureError {
     SessionUnavailable,
     DesktopUnavailable,
     DisplayChanged,
+    SessionOrDisplayEvent,
     CaptureUnavailable,
     BlackFrame,
     Stopped,
@@ -163,6 +176,145 @@ fn default_desktop() -> Result<(), CaptureError> {
         return Err(CaptureError::DesktopUnavailable);
     }
     Ok(())
+}
+
+// A hidden top-level window on the capture worker (not a visible UI and not
+// a message-only window, which would miss broadcast display notifications).
+// Latch *any* local WTS session transition or display/power event, including
+// lock+unlock between frames, until the entire capture is explicitly restarted.
+const WATCH_CLASS: windows_sys::core::PCWSTR =
+    windows_sys::core::w!("RustRGB_Ambience_SessionWatch");
+fn invalidating_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_WTSSESSION_CHANGE
+            | WM_DISPLAYCHANGE
+            | WM_POWERBROADCAST
+            | WM_CLOSE
+            | WM_QUERYENDSESSION
+            | WM_ENDSESSION
+            | WM_QUIT
+    )
+}
+unsafe extern "system" fn watch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if invalidating_message(msg) {
+        let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        if data != 0 {
+            // The capture thread owns the boxed Cell; no pointer from an
+            // external window message is read or dereferenced.
+            unsafe { &*(data as *const Cell<bool>) }.set(true);
+        }
+        return if matches!(msg, WM_POWERBROADCAST | WM_QUERYENDSESSION) {
+            1
+        } else {
+            0
+        };
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+struct SessionWatch {
+    hwnd: HWND,
+    instance: HINSTANCE,
+    registered: bool,
+    subscribed: bool,
+    invalidated: Box<Cell<bool>>,
+    _thread: PhantomData<Rc<()>>,
+}
+impl SessionWatch {
+    fn start() -> Result<Self, CaptureError> {
+        let mut w = Self {
+            hwnd: 0,
+            instance: unsafe { GetModuleHandleW(ptr::null()) },
+            registered: false,
+            subscribed: false,
+            invalidated: Box::new(Cell::new(false)),
+            _thread: PhantomData,
+        };
+        if w.instance == 0 {
+            return Err(CaptureError::CaptureUnavailable);
+        }
+        unsafe {
+            let mut class: WNDCLASSW = zeroed();
+            class.lpfnWndProc = Some(watch_proc);
+            class.hInstance = w.instance;
+            class.lpszClassName = WATCH_CLASS;
+            if RegisterClassW(&class) == 0 {
+                return Err(CaptureError::CaptureUnavailable);
+            }
+            w.registered = true;
+            // No WS_VISIBLE, no ShowWindow, no focus/foreground request.
+            w.hwnd = CreateWindowExW(
+                0,
+                WATCH_CLASS,
+                windows_sys::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                w.instance,
+                ptr::null(),
+            );
+            if w.hwnd == 0 {
+                return Err(CaptureError::CaptureUnavailable);
+            }
+            let data = (&*w.invalidated as *const Cell<bool>) as isize;
+            SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, data);
+            if GetWindowLongPtrW(w.hwnd, GWLP_USERDATA) != data
+                || WTSRegisterSessionNotification(w.hwnd, NOTIFY_FOR_THIS_SESSION) == 0
+            {
+                return Err(CaptureError::SessionUnavailable);
+            }
+            w.subscribed = true;
+        }
+        Ok(w)
+    }
+    fn check(&self) -> Result<(), CaptureError> {
+        // Drain only this worker-owned hidden window. PeekMessage also
+        // delivers synchronous sent messages; never dispatch unrelated UI.
+        // Stop under a flood rather than livelock or miss a privacy event.
+        for _ in 0..32 {
+            if self.invalidated.get() {
+                return Err(CaptureError::SessionOrDisplayEvent);
+            }
+            let mut msg: MSG = unsafe { zeroed() };
+            if unsafe { PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) } == 0 {
+                return if self.invalidated.get() {
+                    Err(CaptureError::SessionOrDisplayEvent)
+                } else {
+                    Ok(())
+                };
+            }
+            if invalidating_message(msg.message) {
+                self.invalidated.set(true);
+                return Err(CaptureError::SessionOrDisplayEvent);
+            }
+            // Pop irrelevant messages; no dispatch except our own window.
+            if msg.hwnd == self.hwnd {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+        self.invalidated.set(true);
+        Err(CaptureError::SessionOrDisplayEvent)
+    }
+}
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        unsafe {
+            if self.subscribed {
+                WTSUnRegisterSessionNotification(self.hwnd);
+            }
+            if self.hwnd != 0 {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+            if self.registered {
+                UnregisterClassW(WATCH_CLASS, self.instance);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,6 +485,7 @@ impl Drop for Resources {
 
 pub(crate) struct PrimaryCapture {
     resources: Option<Resources>,
+    watch: Option<SessionWatch>,
     display: Display,
     session: u32,
     next: Instant,
@@ -346,12 +499,14 @@ impl PrimaryCapture {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, CaptureError> {
         require_activation(explicit_user_activation, cancelled)?;
+        let watch = SessionWatch::start()?;
         let session = local_console()?;
         default_desktop()?;
         let display = primary()?;
         let resources = Resources::new(&display)?;
         let result = Self {
             resources: Some(resources),
+            watch: Some(watch),
             display,
             session,
             next: Instant::now(),
@@ -364,12 +519,17 @@ impl PrimaryCapture {
         if cancelled() {
             return Err(CaptureError::Cancelled);
         }
+        self.watch.as_ref().ok_or(CaptureError::Stopped)?.check()?;
         if local_console()? != self.session {
             return Err(CaptureError::SessionUnavailable);
         }
         default_desktop()?;
         if primary()? != self.display {
             return Err(CaptureError::DisplayChanged);
+        }
+        self.watch.as_ref().ok_or(CaptureError::Stopped)?.check()?;
+        if cancelled() {
+            return Err(CaptureError::Cancelled);
         }
         Ok(())
     }
@@ -382,7 +542,7 @@ impl PrimaryCapture {
     ) -> Result<Option<Frame>, CaptureError> {
         let result = self.sample_inner(cancelled);
         if result.is_err() {
-            self.resources.take();
+            self.stop();
         }
         result
     }
@@ -402,12 +562,13 @@ impl PrimaryCapture {
         if cancelled() {
             return Err(CaptureError::Cancelled);
         }
+        let started = Instant::now();
         let frame = self
             .resources
             .as_mut()
             .ok_or(CaptureError::Stopped)?
             .capture()?;
-        self.next = Instant::now() + INTERVAL;
+        self.next = started + INTERVAL;
         // Drop/zero temporary frame if display, session, or cancellation changed.
         self.check(cancelled)?;
         Ok(Some(frame))
@@ -424,13 +585,14 @@ impl PrimaryCapture {
         }
         let result = self.check(cancelled);
         if result.is_err() {
-            self.resources.take();
+            self.stop();
         }
         result
     }
 
     pub(crate) fn stop(&mut self) {
         self.resources.take();
+        self.watch.take();
     }
 }
 
@@ -481,7 +643,24 @@ mod tests {
     }
 
     #[test]
-    fn cadence_is_at_most_ten_hz() {
-        assert_eq!(INTERVAL, Duration::from_millis(100));
+    fn cadence_is_at_most_thirty_hz() {
+        assert_eq!(INTERVAL, Duration::from_nanos(33_333_334));
+        assert!(INTERVAL.as_nanos() * MAX_FPS as u128 >= 1_000_000_000);
+    }
+
+    #[test]
+    fn all_session_change_and_display_messages_latch_without_windows_calls() {
+        for msg in [
+            WM_WTSSESSION_CHANGE,
+            WM_DISPLAYCHANGE,
+            WM_POWERBROADCAST,
+            WM_CLOSE,
+            WM_QUERYENDSESSION,
+            WM_ENDSESSION,
+            WM_QUIT,
+        ] {
+            assert!(invalidating_message(msg));
+        }
+        assert!(!invalidating_message(0));
     }
 }

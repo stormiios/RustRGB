@@ -1,4 +1,6 @@
+use super::{LedPosition, SpatialGeometry, SpatialZone};
 use std::{
+    hash::{Hash, Hasher},
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
     time::Duration,
@@ -47,13 +49,91 @@ pub struct Device {
 // Exact geometry verified on this prototype setup, not a generic count guess.
 const MSI_LENGTHS: [u32; 3] = [1, 60, 60];
 const HYPERX_LENGTHS: [u32; 1] = [87];
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Controller {
     slot: usize,
     device: Device,
     path: String,
     mode_names: Vec<String>,
     geometry: Vec<u8>,
+    zones: Vec<(String, usize, usize)>,
+    led_names: Vec<String>,
+    matrix: Option<MatrixPositions>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MatrixPositions {
+    width: u32,
+    height: u32,
+    positions: Vec<(u32, u32)>,
+}
+// Official SDK Matrix Map Data, row-major u32 entries; 0xFFFFFFFF == no LED.
+// Only expose complete, unique, exact global keyboard indices (one verified zone).
+fn keyboard_matrix(mut b: &[u8], count: usize) -> Option<MatrixPositions> {
+    let height = number(&mut b).ok()?;
+    let width = number(&mut b).ok()?;
+    if width == 0 || height == 0 || width > 128 || height > 128 {
+        return None;
+    }
+    let cells = (width as usize).checked_mul(height as usize)?;
+    if cells < count || cells > 4096 || b.len() != cells.checked_mul(4)? {
+        return None;
+    }
+    let mut positions = vec![None; count];
+    for i in 0..cells {
+        let n = number(&mut b).ok()?;
+        if n == u32::MAX {
+            continue;
+        }
+        let slot = positions.get_mut(n as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some((i as u32 % width, i as u32 / width));
+    }
+    Some(MatrixPositions {
+        width,
+        height,
+        positions: positions.into_iter().collect::<Option<Vec<_>>>()?,
+    })
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GeometryProof(Controller);
+impl GeometryProof {
+    pub(crate) fn public(&self) -> SpatialGeometry {
+        let c = &self.0;
+        // Local stable label for drafts only. Exact descriptor equality is independently required before use.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        c.slot.hash(&mut h);
+        c.path.hash(&mut h);
+        c.geometry.hash(&mut h);
+        c.mode_names.hash(&mut h);
+        let id = format!("{}-{:016x}", c.slot, h.finish());
+        let suggested_positions = c.matrix.as_ref().map(|m| {
+            m.positions
+                .iter()
+                .map(|&(x, y)| LedPosition {
+                    x: (x as f32 + 0.5) / m.width as f32,
+                    y: (y as f32 + 0.5) / m.height as f32,
+                })
+                .collect()
+        });
+        SpatialGeometry {
+            id,
+            slot: c.slot,
+            led_names: c.led_names.clone(),
+            zones: c
+                .zones
+                .iter()
+                .map(|(name, start, count)| SpatialZone {
+                    name: name.clone(),
+                    start: *start,
+                    count: *count,
+                })
+                .collect(),
+            suggested_positions,
+        }
+    }
 }
 fn hid_slot(path: &str) -> R<usize> {
     check(path.starts_with("HID"))?;
@@ -109,10 +189,12 @@ fn parse(index: u32, mut b: &[u8]) -> R<Controller> {
     };
     check(zones == expected_names.len())?;
     let mut total = 0usize;
+    let mut mapped_zones = Vec::new();
+    let mut matrix = None;
     for (&label, &expected_len) in expected_names.iter().zip(expected_lengths) {
         let zone = string(&mut b)?;
         // SDK zone_type, leds_min, leds_max, leds_count.
-        let _kind = number(&mut b)?;
+        let zone_kind = number(&mut b)?;
         let min = number(&mut b)?;
         let max = number(&mut b)?;
         let len = number(&mut b)?;
@@ -120,11 +202,15 @@ fn parse(index: u32, mut b: &[u8]) -> R<Controller> {
         // OpenRGB may use zero min/max for zones not supporting resizing.
         // A reported nonzero bound must still agree with the verified size.
         check((min == 0 || min <= len) && (max == 0 || len <= max))?;
+        mapped_zones.push((zone.clone(), total, len as usize));
         total += len as usize;
         #[cfg(test)]
         println!("{zone} {len}");
         let n = short(&mut b)?;
-        take(&mut b, n)?;
+        let map = take(&mut b, n)?;
+        if slot == 1 && zone_kind == 2 && n > 0 {
+            matrix = keyboard_matrix(map, len as usize);
+        }
         for _ in 0..short(&mut b)? {
             string(&mut b)?;
             take(&mut b, 12)?;
@@ -133,8 +219,9 @@ fn parse(index: u32, mut b: &[u8]) -> R<Controller> {
     }
     let n = short(&mut b)?;
     check(total == n && (1..=4096).contains(&n))?;
+    let mut led_names = Vec::with_capacity(n);
     for _ in 0..n {
-        string(&mut b)?;
+        led_names.push(string(&mut b)?);
         take(&mut b, 4)?;
     }
     let mut geometry = before_geometry[..before_geometry.len() - b.len()].to_vec();
@@ -162,6 +249,9 @@ fn parse(index: u32, mut b: &[u8]) -> R<Controller> {
         path,
         mode_names,
         geometry,
+        zones: mapped_zones,
+        led_names,
+        matrix,
     })
 }
 fn send(s: &mut TcpStream, index: u32, id: u32, data: &[u8]) -> R<()> {
@@ -236,6 +326,57 @@ impl Sdk {
         // target index: unknown/duplicate additions and swaps must fail closed.
         check(read_controllers(&mut self.stream)? == self.controllers)
     }
+
+    pub(crate) fn geometry_proof(&self, k: usize) -> Option<GeometryProof> {
+        self.controllers
+            .get(k)?
+            .as_ref()
+            .cloned()
+            .map(GeometryProof)
+    }
+    /// Whole-device vector, exact SDK-index order and count. No single-LED command storm.
+    /// Every packet retains fresh descriptor and caller ownership/session guards.
+    pub(crate) fn colors_guarded(
+        &mut self,
+        k: usize,
+        colors: &[[u8; 3]],
+        first: bool,
+        authorize: impl FnMut() -> R<()>,
+    ) -> R<()> {
+        self.colors_guarded_with(k, colors, first, authorize, || {
+            if super::blocked() {
+                Err(io::Error::other("Another lighting program active"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn colors_guarded_with(
+        &mut self,
+        k: usize,
+        colors: &[[u8; 3]],
+        first: bool,
+        mut authorize: impl FnMut() -> R<()>,
+        mut writers: impl FnMut() -> R<()>,
+    ) -> R<()> {
+        let d = self
+            .controllers
+            .get(k)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.device)
+            .ok_or_else(|| io::Error::other("Missing verified USB device"))?;
+        let data = vector_payload(d.count, colors)?;
+        self.revalidate()?;
+        writers()?;
+        if first {
+            authorize()?;
+            send(&mut self.stream, d.index, 1100, &[])?;
+            self.revalidate()?;
+            writers()?;
+        }
+        authorize()?;
+        send(&mut self.stream, d.index, 1050, &data)
+    }
     pub fn color_guarded(
         &mut self,
         k: usize,
@@ -274,6 +415,16 @@ fn direct_guarded(
     let data = payload(d.count, rgb);
     authorize()?;
     send(s, d.index, 1050, &data)
+}
+
+fn vector_payload(n: u16, colors: &[[u8; 3]]) -> R<Vec<u8>> {
+    check(n > 0 && usize::from(n) == colors.len() && colors.len() <= 4096)?;
+    let mut data = (6 + 4 * u32::from(n)).to_le_bytes().to_vec();
+    data.extend(n.to_le_bytes());
+    for &[r, g, b] in colors {
+        data.extend([r, g, b, 0]);
+    }
+    Ok(data)
 }
 fn payload(n: u16, [r, g, b]: [u8; 3]) -> Vec<u8> {
     let mut data = (6 + 4 * u32::from(n)).to_le_bytes().to_vec();
@@ -664,4 +815,86 @@ fn cancel_between_direct_and_update_sends_no_update() -> R<()> {
     assert_eq!(calls, 2);
     drop(stream);
     server.join().unwrap()
+}
+
+#[test]
+fn spatial_sdk_vector_and_keyboard_matrix_guard() {
+    let v = vector_payload(2, &[[255, 0, 0], [0, 0, 255]]).unwrap();
+    assert_eq!(v, [14, 0, 0, 0, 2, 0, 255, 0, 0, 0, 0, 0, 255, 0]);
+    assert!(vector_payload(87, &[[0, 0, 0]; 86]).is_err());
+    assert!(vector_payload(0, &[]).is_err());
+    let mut map = Vec::new();
+    for n in [2u32, 2, 0, u32::MAX, 1, 2] {
+        map.extend(n.to_le_bytes());
+    }
+    let m = keyboard_matrix(&map, 3).unwrap();
+    assert_eq!(m.positions, vec![(0, 0), (0, 1), (1, 1)]);
+    map[12..16].copy_from_slice(&0u32.to_le_bytes());
+    assert!(keyboard_matrix(&map, 3).is_none());
+    map[12..16].copy_from_slice(&3u32.to_le_bytes());
+    assert!(keyboard_matrix(&map, 3).is_none());
+    assert!(keyboard_matrix(&map[..8], 3).is_none());
+}
+
+#[test]
+fn spatial_mock_whole_vector_revalidation_and_cancel() -> R<()> {
+    use std::{net::TcpListener, thread};
+    for cancel in [false, true] {
+        let colors: Vec<[u8; 3]> = (0..87)
+            .map(|i| if i % 2 == 0 { [255, 0, 0] } else { [0, 0, 255] })
+            .collect();
+        let expected = vector_payload(87, &colors)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let addr = listener.local_addr()?;
+        let controller = fixture(1, &[87], "&MI_02");
+        let server = thread::spawn(move || -> R<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            request(&mut stream, 0, 40, &VERSION)?;
+            send(&mut stream, 0, 40, &6u32.to_le_bytes())?;
+            request(&mut stream, 0, 50, b"RustRGB\0")?;
+            for round in 0..3 {
+                request(&mut stream, 0, 0, &[])?;
+                send(&mut stream, 0, 0, &1u32.to_le_bytes())?;
+                request(&mut stream, 0, 1, &VERSION)?;
+                send(&mut stream, 0, 1, &controller)?;
+                if round == 1 {
+                    request(&mut stream, 0, 1100, &[])?;
+                }
+            }
+            if cancel {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte)?, 0);
+            } else {
+                request(&mut stream, 0, 1050, &expected)?;
+            }
+            Ok(())
+        });
+        let mut sdk = Sdk::connect(addr)?;
+        let mut checks = 0;
+        let mut writers = 0;
+        let result = sdk.colors_guarded_with(
+            1,
+            &colors,
+            true,
+            || {
+                checks += 1;
+                if cancel && checks == 2 {
+                    Err(io::Error::other("cancelled"))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                writers += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_err(), cancel);
+        assert_eq!(checks, 2);
+        assert_eq!(writers, 2);
+        drop(sdk);
+        server.join().unwrap()?;
+    }
+    Ok(())
 }

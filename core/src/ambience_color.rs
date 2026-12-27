@@ -197,3 +197,386 @@ mod tests {
         println!("1000 synthetic 1080p analyses: {:?}; source sampling 4320 pixels/frame; capture excluded",now.elapsed());
     }
 }
+
+ 
+/// A physical-layout input is presentation data, never a device identifier.
+/// Coordinates are normalized to [0,1], y increases down the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedPosition {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceTransform {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Clockwise degrees in the normalized screen square, not pixel-space.
+    pub rotation_deg: f32,
+}
+
+impl Default for DeviceTransform {
+    fn default() -> Self {
+        Self {
+            center_x: 0.5,
+            center_y: 0.5,
+            width: 0.8,
+            height: 0.75,
+            rotation_deg: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampleOptions {
+    pub brightness: u8,
+    pub saturation: u8,
+    pub black_bars: bool,
+    /// Half-width/half-height of each axis-aligned sample zone, relative to
+    /// the sampled content dimensions. Zero is nearest-cell sampling.
+    pub radius: f32,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        Self {
+            brightness: 65,
+            saturation: 100,
+            black_bars: true,
+            radius: 0.035,
+        }
+    }
+}
+
+pub const MAX_LED_POSITIONS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpatialError {
+    InvalidFrame,
+    InvalidTransform,
+    InvalidPosition,
+    InvalidOptions,
+    InvalidLedCount,
+}
+
+impl std::fmt::Display for SpatialError {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(match self {
+            Self::InvalidFrame => "Invalid packed RGB frame",
+            Self::InvalidTransform => "Device layout must fit within the normalized canvas",
+            Self::InvalidPosition => "LED positions must be finite and normalized to [0,1]",
+            Self::InvalidOptions => "Spatial sampling settings are out of range",
+            Self::InvalidLedCount => "Layout needs 1 to 4096 verified LED positions",
+        })
+    }
+}
+
+impl std::error::Error for SpatialError {}
+
+fn normalized(v: f32) -> bool {
+    v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+impl LedPosition {
+    pub fn validate(&self) -> Result<(), SpatialError> {
+        if normalized(self.x) && normalized(self.y) {
+            Ok(())
+        } else {
+            Err(SpatialError::InvalidPosition)
+        }
+    }
+}
+
+impl DeviceTransform {
+    fn rotation(&self) -> (f32, f32) {
+        self.rotation_deg.to_radians().sin_cos()
+    }
+
+    fn raw_map(&self, pos: LedPosition, (sin, cos): (f32, f32)) -> LedPosition {
+        let x = (pos.x - 0.5) * self.width;
+        let y = (pos.y - 0.5) * self.height;
+        LedPosition {
+            x: self.center_x + x * cos - y * sin,
+            y: self.center_y + x * sin + y * cos,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SpatialError> {
+        if !normalized(self.center_x)
+            || !normalized(self.center_y)
+            || !normalized(self.width)
+            || !normalized(self.height)
+            || self.width == 0.0
+            || self.height == 0.0
+            || !self.rotation_deg.is_finite()
+            || !(-360.0..=360.0).contains(&self.rotation_deg)
+        {
+            return Err(SpatialError::InvalidTransform);
+        }
+        let rotation = self.rotation();
+        // The box is convex: if four corners fit, every local LED does too.
+        // Permit only tiny trigonometric roundoff (e.g. a 90-degree turn).
+        const EPS: f32 = 1e-5;
+        for x in [0.0, 1.0] {
+            for y in [0.0, 1.0] {
+                let p = self.raw_map(LedPosition { x, y }, rotation);
+                if !(-EPS..=1.0 + EPS).contains(&p.x)
+                    || !(-EPS..=1.0 + EPS).contains(&p.y)
+                {
+                    return Err(SpatialError::InvalidTransform);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Useful for rendering the same layout geometry in the UI. Validation
+    /// must not be bypassed to make an off-canvas rectangle appear on-screen.
+    pub fn map(&self, pos: LedPosition) -> Result<LedPosition, SpatialError> {
+        self.validate()?;
+        pos.validate()?;
+        Ok(clamp_roundoff(self.raw_map(pos, self.rotation())))
+    }
+}
+
+fn clamp_roundoff(p: LedPosition) -> LedPosition {
+    LedPosition {
+        x: p.x.clamp(0.0, 1.0),
+        y: p.y.clamp(0.0, 1.0),
+    }
+}
+
+pub fn validate_transform(transform: DeviceTransform) -> Result<(), SpatialError> {
+    transform.validate()
+}
+
+impl SampleOptions {
+    pub fn validate(&self) -> Result<(), SpatialError> {
+        if self.brightness > 100
+            || self.saturation > 100
+            || !self.radius.is_finite()
+            || !(0.0..=0.25).contains(&self.radius)
+        {
+            return Err(SpatialError::InvalidOptions);
+        }
+        Ok(())
+    }
+}
+
+/// Compute a discrete sample zone. A nearest-cell case intentionally has
+/// exactly one sample, including the final pixel at normalized edge 1.
+fn spatial_span(center: f32, radius: f32, len: usize) -> (usize, usize) {
+    let nearest = ((center * len as f32).floor() as usize).min(len - 1);
+    if radius == 0.0 {
+        return (nearest, nearest + 1);
+    }
+    let lo = (((center - radius).max(0.0) * len as f32).floor() as usize).min(len - 1);
+    let hi = (((center + radius).min(1.0) * len as f32).ceil() as usize)
+        .max(lo + 1)
+        .min(len);
+    (lo, hi)
+}
+
+fn spatial_output(sum: [f64; 3], count: usize, opts: SampleOptions) -> [u8; 3] {
+    let s = sum.map(|v| srgb(((v / count as f64).clamp(0.0, 1.0)) as f32));
+    let hi = s[0].max(s[1]).max(s[2]);
+    let lo = s[0].min(s[1]).min(s[2]);
+    let sat_cap = opts.saturation as f32 / 100.0;
+    let actual = if hi > 0.0 { (hi - lo) / hi } else { 0.0 };
+    let retain = if actual > sat_cap { sat_cap / actual } else { 1.0 };
+    let level = opts.brightness as f32 / 100.0;
+    s.map(|v| ((hi + (v - hi) * retain) * level * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Pure spatial RGB analysis. Exactly one output per caller-supplied,
+/// verified LED position, preserving order; never guesses any physical map.
+/// Bounds: at most 80*54 source RGB triplets, 4096 LEDs, and one summed-area
+/// table (<=81*55 RGB f64 entries) per call. No hardware or frame retention.
+/// With black_bars enabled, normalized positions refer to detected content
+/// (outer uniformly near-black edges trimmed by at most one quarter per side).
+/// With it disabled, positions refer to the entire source frame.
+/// The box and rotation use a normalized square, so render transformed
+/// corners in that space before scaling to the actual display aspect ratio.
+pub fn sample_leds(
+    rgb: &[[u8; 3]],
+    width: usize,
+    height: usize,
+    transform: DeviceTransform,
+    positions: &[LedPosition],
+    options: SampleOptions,
+) -> Result<Vec<[u8; 3]>, SpatialError> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(rgb.len()) {
+        return Err(SpatialError::InvalidFrame);
+    }
+    transform.validate()?;
+    options.validate()?;
+    if positions.is_empty() || positions.len() > MAX_LED_POSITIONS {
+        return Err(SpatialError::InvalidLedCount);
+    }
+    for p in positions {
+        p.validate()?;
+    }
+
+    let (w, h) = (width.min(NX), height.min(NY));
+    let mut sample = [[0u8; 3]; NX * NY];
+    let xs: [usize; NX] =
+        std::array::from_fn(|i| if i < w { center_sample(i, w, width) } else { 0 });
+    for y in 0..h {
+        let base = center_sample(y, h, height) * width;
+        for x in 0..w {
+            sample[y * w + x] = rgb[base + xs[x]];
+        }
+    }
+
+    let (mut l, mut r, mut t, mut b) = (0, w, 0, h);
+    if options.black_bars {
+        // Near-black letterbox/pillarbox heuristic, deliberately bounded.
+        while t < h / 4 && (l..r).all(|x| dark(sample[t * w + x])) { t += 1; }
+        while b > h - h / 4 && (l..r).all(|x| dark(sample[(b - 1) * w + x])) { b -= 1; }
+        while l < w / 4 && (t..b).all(|y| dark(sample[y * w + l])) { l += 1; }
+        while r > w - w / 4 && (t..b).all(|y| dark(sample[y * w + r - 1])) { r -= 1; }
+    }
+
+    // Linear-light summed-area table: bounded work independent of window
+    // radius and LED count, and f64 avoids quantization/cancellation on dark cells.
+    let stride = w + 1;
+    let mut prefix = vec![[0.0f64; 3]; stride * (h + 1)];
+    let table = linear_table();
+    for y in 0..h {
+        let mut row = [0.0; 3];
+        for x in 0..w {
+            let index = (y + 1) * stride + x + 1;
+            let above = prefix[index - stride];
+            for c in 0..3 {
+                row[c] += f64::from(table[sample[y * w + x][c] as usize]);
+                prefix[index][c] = above[c] + row[c];
+            }
+        }
+    }
+
+    let rotation = transform.rotation();
+    let mut colors = Vec::with_capacity(positions.len());
+    for &position in positions {
+        let mapped = clamp_roundoff(transform.raw_map(position, rotation));
+        let (xl, xr) = spatial_span(mapped.x, options.radius, r - l);
+        let (yt, yb) = spatial_span(mapped.y, options.radius, b - t);
+        let (xl, xr, yt, yb) = (xl + l, xr + l, yt + t, yb + t);
+        let sum = std::array::from_fn(|c| {
+            prefix[yb * stride + xr][c] - prefix[yt * stride + xr][c]
+                - prefix[yb * stride + xl][c] + prefix[yt * stride + xl][c]
+        });
+        colors.push(spatial_output(sum, (xr - xl) * (yb - yt), options));
+    }
+    Ok(colors)
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::*;
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    const FULL: SampleOptions = SampleOptions {
+        brightness: 100, saturation: 100, black_bars: false, radius: 0.0,
+    };
+    const WHOLE: DeviceTransform = DeviceTransform {
+        center_x: 0.5, center_y: 0.5, width: 1.0, height: 1.0, rotation_deg: 0.0,
+    };
+    const LEFT: LedPosition = LedPosition { x: 0.1, y: 0.5 };
+    const RIGHT: LedPosition = LedPosition { x: 0.9, y: 0.5 };
+    const CENTER: LedPosition = LedPosition { x: 0.5, y: 0.5 };
+
+    fn split(w: usize, h: usize) -> Vec<[u8; 3]> {
+        (0..w*h).map(|i| if i%w < w/2 { RED } else { BLUE }).collect()
+    }
+
+    #[test]
+    fn split_order_translation_resize_rotation() {
+        let p = split(64, 36);
+        let normal = DeviceTransform { width: 0.8, height: 0.8, ..WHOLE };
+        let leds = [LEFT, RIGHT, LEFT];
+        assert_eq!(sample_leds(&p, 64, 36, normal, &leds, FULL).unwrap(), [RED, BLUE, RED]);
+        let rotated = DeviceTransform { rotation_deg: 180.0, ..normal };
+        assert_eq!(sample_leds(&p, 64, 36, rotated, &leds, FULL).unwrap(), [BLUE, RED, BLUE]);
+        let moved = DeviceTransform { center_x: 0.25, width: 0.4, ..normal };
+        assert_eq!(sample_leds(&p, 64, 36, moved, &leds, FULL).unwrap(), [RED; 3]);
+
+        let top_bottom: Vec<_> = (0..64*36).map(|i| if i/64 < 18 { RED } else { BLUE }).collect();
+        let turn = DeviceTransform { rotation_deg: 90.0, ..normal };
+        assert_eq!(sample_leds(&top_bottom, 64, 36, turn, &[LEFT, RIGHT], FULL).unwrap(), [RED, BLUE]);
+        let pt = turn.map(LEFT).unwrap();
+        assert!((pt.x - 0.5).abs() < 1e-5 && pt.y < 0.5);
+    }
+
+    #[test]
+    fn spatial_zone_linear_light_and_color_caps() {
+        let options = SampleOptions { radius: 0.25, ..FULL };
+        let mixed = sample_leds(&[RED, BLUE], 2, 1, WHOLE, &[CENTER], options).unwrap()[0];
+        assert!(mixed[0].abs_diff(188) <= 1 && mixed[2].abs_diff(188) <= 1 && mixed[1] == 0);
+        let cap = SampleOptions { brightness: 40, saturation: 50, ..FULL };
+        assert_eq!(sample_leds(&[RED], 1, 1, WHOLE, &[CENTER], cap).unwrap(), [[102, 51, 51]]);
+        let off = SampleOptions { brightness: 0, ..FULL };
+        assert_eq!(sample_leds(&[RED], 1, 1, WHOLE, &[CENTER], off).unwrap(), [[0; 3]]);
+        assert_eq!(sample_leds(&[RED, BLUE], 2, 1, WHOLE, &[LedPosition{x:1.0,y:1.0}], FULL).unwrap(), [BLUE]);
+    }
+
+    #[test]
+    fn black_bars_are_optional_content_mapping() {
+        let mut p=vec![[0;3];16*12];
+        for y in 3..9 {
+            for x in 4..12 { p[y*16+x]=if x<8 { RED } else { BLUE }; }
+        }
+        let top = LedPosition {x:0.05,y:0.05};
+        assert_eq!(sample_leds(&p,16,12,WHOLE,&[top],FULL).unwrap(),[[0;3]]);
+        let options=SampleOptions{black_bars:true,..FULL};
+        assert_eq!(sample_leds(&p,16,12,WHOLE,&[top],options).unwrap(),[RED]);
+        assert_eq!(sample_leds(&[[0;3];16],4,4,WHOLE,&[CENTER],options).unwrap(),[[0;3]]);
+        assert_eq!(sample_leds(&[BLUE],1,1,WHOLE,&[CENTER],options).unwrap(),[BLUE]);
+    }
+
+    #[test]
+    fn rejects_bad_layout_or_frame_before_sampling() {
+        assert_eq!(sample_leds(&[],usize::MAX,2,WHOLE,&[CENTER],FULL),Err(SpatialError::InvalidFrame));
+        assert_eq!(sample_leds(&[RED],1,2,WHOLE,&[CENTER],FULL),Err(SpatialError::InvalidFrame));
+        assert_eq!(sample_leds(&[RED],1,1,WHOLE,&[],FULL),Err(SpatialError::InvalidLedCount));
+        let many=vec![CENTER;MAX_LED_POSITIONS+1];
+        assert_eq!(sample_leds(&[RED],1,1,WHOLE,&many,FULL),Err(SpatialError::InvalidLedCount));
+        for invalid in [
+            DeviceTransform {width:0.0,..WHOLE},
+            DeviceTransform {height:f32::NAN,..WHOLE},
+            DeviceTransform {rotation_deg:361.0,..WHOLE},
+            DeviceTransform {rotation_deg:45.0,..WHOLE},
+            DeviceTransform {center_x:0.1,..WHOLE},
+            DeviceTransform {center_y:f32::INFINITY,..WHOLE},
+        ] {
+            assert_eq!(validate_transform(invalid), Err(SpatialError::InvalidTransform));
+            assert_eq!(sample_leds(&[RED],1,1,invalid,&[CENTER],FULL),Err(SpatialError::InvalidTransform));
+        }
+        for p in [LedPosition{x:f32::NAN,y:0.0}, LedPosition{x:0.0,y:-0.001}] {
+            assert_eq!(sample_leds(&[RED],1,1,WHOLE,&[p],FULL),Err(SpatialError::InvalidPosition));
+        }
+        for opts in [
+            SampleOptions{radius:f32::NAN,..FULL},
+            SampleOptions{radius:0.26,..FULL},
+            SampleOptions{brightness:101,..FULL},
+            SampleOptions{saturation:101,..FULL},
+        ] {
+            assert_eq!(sample_leds(&[RED],1,1,WHOLE,&[CENTER],opts),Err(SpatialError::InvalidOptions));
+        }
+    }
+
+    #[test]
+    fn independent_led_smoothing_and_bounded_output() {
+        let p=split(64,36);
+        let results=sample_leds(&p,64,36,WHOLE,&[LEFT,RIGHT],FULL).unwrap();
+        let mut smoothers=[Smoother::default(),Smoother::default()];
+        let first:Vec<_>=smoothers.iter_mut().zip(&results).map(|(s,&c)|s.update(c,Duration::from_millis(100))).collect();
+        assert!(first[0][0]>0 && first[0][0]<=24 && first[0][2]==0);
+        assert!(first[1][2]>0 && first[1][2]<=24 && first[1][0]==0);
+        let points=vec![CENTER;MAX_LED_POSITIONS];
+        let all=sample_leds(&p,64,36,WHOLE,&points,FULL).unwrap();
+        assert_eq!(all.len(),MAX_LED_POSITIONS);
+        assert!(all.iter().all(|&c|c==BLUE));
+    }
+}

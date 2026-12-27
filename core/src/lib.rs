@@ -7,6 +7,90 @@ mod controller;
 mod govee;
 mod sdk;
 pub use controller::*;
+// Public spatial DTOs are draft data, never device authorization. Exact fresh SDK geometry
+// is checked independently in the worker before any capture or LED vector send.
+pub use ambience_color::{DeviceTransform, LedPosition, SampleOptions, sample_leds};
+pub const SPATIAL_SAFE_RATE_CAP: u8 = 5; // Raising requires owner-present hardware acceptance, not a UI setting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpatialZone {
+    pub name: String,
+    pub start: usize,
+    pub count: usize,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpatialGeometry {
+    pub id: String,
+    pub slot: usize,
+    pub led_names: Vec<String>,
+    pub zones: Vec<SpatialZone>,
+    pub suggested_positions: Option<Vec<LedPosition>>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpatialDevice {
+    pub slot: usize,
+    pub transform: DeviceTransform,
+    pub positions: Vec<LedPosition>,
+    pub geometry_id: String,
+    pub calibrated: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpatialPlan {
+    pub devices: Vec<SpatialDevice>,
+    pub fps: u8,
+}
+impl SpatialPlan {
+    pub fn validate(
+        &self,
+        profile: Profile,
+        geometry: &[Option<SpatialGeometry>; 2],
+    ) -> io::Result<()> {
+        profile.validate()?;
+        if profile.effect != SCREEN_AMBIENCE
+            || !matches!(profile.target, 0 | 1 | 4)
+            || !(15..=30).contains(&self.fps)
+        {
+            return Err(Error::other(
+                "Spatial ambience requires verified USB and requested 15–30 FPS",
+            ));
+        }
+        let expected = if profile.target == 4 { 2 } else { 1 };
+        if self.devices.len() != expected {
+            return Err(Error::other(
+                "Spatial plan must include exactly selected USB devices",
+            ));
+        }
+        let mut seen = [false; 2];
+        for d in &self.devices {
+            if d.slot >= 2 || !profile.selected(d.slot) || seen[d.slot] || !d.calibrated {
+                return Err(Error::other(
+                    "Spatial device mapping must be explicitly calibrated for each selected USB target",
+                ));
+            }
+            seen[d.slot] = true;
+            let g = geometry[d.slot]
+                .as_ref()
+                .filter(|g| g.slot == d.slot && g.id == d.geometry_id)
+                .ok_or_else(|| Error::other("Spatial geometry changed or not scanned"))?;
+            let expected = if d.slot == 0 { 121 } else { 87 };
+            if d.positions.len() != expected || g.led_names.len() != expected {
+                return Err(Error::other(
+                    "Spatial LED count must match exact SDK geometry",
+                ));
+            }
+            // Validate draft-only geometry without sampling pixels or allocating output vectors on UI redraw.
+            d.transform
+                .validate()
+                .map_err(|e| Error::other(format!("Invalid spatial transform: {e:?}")))?;
+            for point in &d.positions {
+                point
+                    .validate()
+                    .map_err(|e| Error::other(format!("Invalid spatial point: {e:?}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 use std::{
     fs,
     io::{self, Error, Read, Write},
