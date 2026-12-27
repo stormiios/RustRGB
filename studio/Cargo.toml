@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+native-engine = ["rustrgb/native-engine"]
+
 [dependencies]
 eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 
@@ -19,6 +22,7 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 8
 panic = "abort"
+
 
 
 

@@ -90,6 +90,35 @@ pub fn competing_writer() -> bool {
     processes().map_or(true, |p| conflicts(&p))
 }
 
+// Native-only guard: inspect process *names*, never connect to, start, stop,
+// query package/config of, or use an OpenRGB backend. A known external writer
+// is not adopted in this mode. Keep the previously reviewed idle service
+// exception; exclusive UDP additionally blocks any active same-port writer.
+#[cfg(feature = "native-engine")]
+fn native_conflicts(list: &[Proc]) -> bool {
+    conflicts(list) || list.iter().any(|p| p.exe == "openrgb.exe")
+}
+#[cfg(feature = "native-engine")]
+pub(crate) fn native_competing_writer() -> bool {
+    processes().map_or(true, |p| native_conflicts(&p))
+}
+#[cfg(all(test, feature = "native-engine"))]
+#[test]
+fn native_writer_never_adopts_openrgb_or_signalrgb() {
+    assert!(native_conflicts(&[Proc {
+        pid: 1,
+        exe: "openrgb.exe".into()
+    }]));
+    assert!(native_conflicts(&[Proc {
+        pid: 1,
+        exe: "signalrgb.exe".into()
+    }]));
+    assert!(!native_conflicts(&[Proc {
+        pid: 1,
+        exe: "ordinary-game.exe".into()
+    }]));
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Listener {
     pid: u32,
