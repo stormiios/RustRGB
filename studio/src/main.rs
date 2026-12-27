@@ -1,0 +1,749 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Pure UI prototype. No OpenRGB, Govee, filesystem profiles, process control, or device IO.
+use eframe::egui::{self, *};
+use std::time::Instant;
+mod live;
+use live::Live;
+use rustrgb::{Command, Profile as CoreProfile};
+
+const SHELL: Color32 = Color32::from_rgb(16,19,24);
+const NAV: Color32 = Color32::from_rgb(21,26,33);
+const SURFACE: Color32 = Color32::from_rgb(26,32,40);
+const SOFT: Color32 = Color32::from_rgb(37,47,58);
+const BORDER: Color32 = Color32::from_rgb(49,64,80);
+const TEXT: Color32 = Color32::from_rgb(239,244,248);
+const MUTED: Color32 = Color32::from_rgb(166,181,196);
+const QUIET: Color32 = Color32::from_rgb(133,151,166);
+const ACCENT: Color32 = Color32::from_rgb(126,189,239);
+const ON_ACCENT: Color32 = Color32::from_rgb(11,32,46);
+const PALETTE: [(Color32,&str);7] = [
+    (Color32::from_rgb(126,189,239),"Frost"), (Color32::from_rgb(244,173,101),"Amber"),
+    (Color32::from_rgb(238,119,130),"Coral"), (Color32::from_rgb(163,139,235),"Lavendel"),
+    (Color32::from_rgb(108,200,170),"Mint"), (Color32::from_rgb(244,244,236),"Perle"),
+    (Color32::from_rgb(56,91,152),"Midnatt"),
+];
+const DEVICES: [(&str,&str,Icon);5] = [
+    ("Alle 3 enheter","Samlet · fast farge",Icon::Grid),
+    ("MSI B760M","Gaming Plus WiFi · USB",Icon::Chip),
+    ("HyperX Alloy Origins","Core · USB",Icon::Keyboard),
+    ("Govee H6047","PC-lys · LAN",Icon::Lamp),
+    ("Begge USB","MSI + HyperX",Icon::Grid)
+];
+#[derive(Clone, Copy, PartialEq)]
+enum Effect { Solid, Breathe, Rainbow, Cycle, Ambience }
+impl Effect { fn label(self)->&'static str {match self{Self::Solid=>"Fast",Self::Breathe=>"Pust",Self::Rainbow=>"Regnbue",Self::Cycle=>"Skift",Self::Ambience=>"Screen Ambience"}} }
+#[derive(Clone, Copy)]
+struct Draft {h:f32,s:f32,v:f32, brightness:f32,speed:f32,effect:Effect}
+impl Draft {
+    fn new(h:f32,s:f32,v:f32)->Self{Self{h,s,v,brightness:0.82,speed:0.45,effect:Effect::Solid}}
+    fn color(self)->Color32{hsv(self.h,self.s,self.v)}
+}
+#[derive(Clone)]
+struct Profile {name:String,draft:Draft,target:Option<usize>}
+#[derive(Clone, Copy, PartialEq)]
+enum Tab{Lighting,Devices,Profiles,Settings}
+#[derive(Clone, Copy)]
+enum Icon{Logo,Sun,Grid,Folder,Settings,Chip,Keyboard,Lamp,Chevron,Plus,Check,Play,Stop,Shield,Reset}
+struct Studio {
+    tab:Tab,target:usize,draft:Draft,hex:String,profile:usize,profiles:Vec<Profile>,
+    profile_name:String,profile_menu:bool,preset_open:bool,profile_page:usize,live:Option<Live>,active:bool,started:Instant,reduced_motion:bool,
+    status:String,capture_frame:Option<u8>,capture_name:&'static str,
+}
+impl Default for Studio{
+    fn default()->Self{
+        let (h,s,v)=rgb_hsv(Color32::from_rgb(148,216,247));let mut draft=Draft::new(h,s,v);draft.brightness=0.65;draft.speed=(80.-25.)/175.;draft.effect=Effect::Breathe;
+        Self {tab:Tab::Lighting,target:1,draft,hex:hex(draft.color()),profile:0,
+            profiles:vec![
+                Profile{name:"Studio".into(),draft,target:None},
+                Profile{name:"Frost".into(),draft:Draft::new(0.54,0.37,1.0),target:None},
+                Profile{name:"Amber".into(),draft:Draft::new(0.085,0.63,0.98),target:None},
+                Profile{name:"Midnatt".into(),draft:Draft::new(0.65,0.68,0.72),target:None},
+            ],profile_name:String::new(),profile_menu:false,preset_open:false,profile_page:0,live:None,active:false,started:Instant::now(),
+            reduced_motion:false,status:"Klar til å forhåndsvise et utkast".into(),capture_frame:None,capture_name:"RustRGB-Studio-actual-preview.png",}
+    }
+}
+// Conventional display/sRGB HSV. The canvas, marker, HEX and RGB share one mapping.
+fn hsv(h:f32,s:f32,v:f32)->Color32{
+    let h=h.rem_euclid(1.)*6.;let s=s.clamp(0.,1.);let v=v.clamp(0.,1.);
+    let c=v*s;let x=c*(1.-(h.rem_euclid(2.)-1.).abs());let m=v-c;
+    let (r,g,b)=match h.floor() as u32{0=>(c,x,0.),1=>(x,c,0.),2=>(0.,c,x),3=>(0.,x,c),4=>(x,0.,c),_=>(c,0.,x)};
+    let to8=|z:f32|((z+m)*255.).round().clamp(0.,255.) as u8;
+    Color32::from_rgb(to8(r),to8(g),to8(b))
+}
+fn rgb_hsv(c:Color32)->(f32,f32,f32){
+    let [r,g,b]=[c.r(),c.g(),c.b()].map(|x|x as f32/255.);
+    let hi=r.max(g).max(b);let lo=r.min(g).min(b);let d=hi-lo;
+    let h=if d<=f32::EPSILON{0.}else if hi==r{((g-b)/d).rem_euclid(6.)/6.}else if hi==g{((b-r)/d+2.)/6.}else{((r-g)/d+4.)/6.};
+    (h,if hi==0.{0.}else{d/hi},hi)
+}
+fn sv_point(r:Rect,s:f32,v:f32)->Pos2{pos2(r.left()+r.width()*s,r.top()+r.height()*(1.-v))}
+fn point_sv(r:Rect,p:Pos2)->(f32,f32){(((p.x-r.left())/r.width()).clamp(0.,1.),(1.-(p.y-r.top())/r.height()).clamp(0.,1.))}
+
+fn screen_supported(target:usize)->bool{matches!(target,1|2|4)}
+fn synthetic_screen(t:f32)->Color32 {
+    // Pure illustration, not screen data. Slowly blend between sample hues.
+    let samples=[[55.,128.,201.],[125.,198.,214.],[225.,157.,106.],[119.,101.,184.]];
+    let phase=(t.max(0.)*0.30).rem_euclid(samples.len() as f32);
+    let i=phase.floor() as usize;let f=phase.fract();let eased=f*f*(3.-2.*f);
+    let a=samples[i];let b=samples[(i+1)%samples.len()];
+    Color32::from_rgb((a[0]+(b[0]-a[0])*eased).round()as u8,(a[1]+(b[1]-a[1])*eased).round()as u8,(a[2]+(b[2]-a[2])*eased).round()as u8)
+}
+fn ui_target(core:usize)->usize{[1,2,3,0,4].get(core).copied().unwrap_or(0)}
+fn core_target(ui:usize)->usize{[3,0,1,2,4].get(ui).copied().unwrap_or(3)}
+impl Draft{
+    fn core(self,target:usize)->CoreProfile{
+        let c=self.color();CoreProfile{target:core_target(target),rgb:[c.r(),c.g(),c.b()],level:(self.brightness*100.).round().clamp(1.,100.) as u8,
+            effect:match self.effect{Effect::Solid=>0,Effect::Breathe=>1,Effect::Rainbow=>2,Effect::Cycle=>3,Effect::Ambience=>4},
+            speed:if self.effect==Effect::Ambience{100}else{(25.+self.speed.clamp(0.,1.)*175.).round() as u16}}
+    }
+    fn from_core(p:CoreProfile)->Self{
+        let (h,s,v)=rgb_hsv(Color32::from_rgb(p.rgb[0],p.rgb[1],p.rgb[2]));
+        Self{h,s,v,brightness:p.level as f32/100.,speed:(p.speed as f32-25.)/175.,effect:match p.effect{1=>Effect::Breathe,2=>Effect::Rainbow,3=>Effect::Cycle,4=>Effect::Ambience,_=>Effect::Solid}}
+    }
+}
+fn hex(c:Color32)->String{format!("{:02X}{:02X}{:02X}",c.r(),c.g(),c.b())}
+fn parse_hex(hex:&str)->Option<Color32>{
+    let h=hex.trim().trim_start_matches('#');if h.len()!=6||!h.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    let [_,r,g,b]=u32::from_str_radix(h,16).ok()?.to_be_bytes();Some(Color32::from_rgb(r,g,b))
+}
+fn rect(x:f32,y:f32,w:f32,h:f32)->Rect{Rect::from_min_size(pos2(x,y),vec2(w.max(0.),h.max(0.)))}
+fn fill(p:&Painter,r:Rect,rad:u8,c:Color32){p.rect_filled(r,rad,c);}
+fn stroke(p:&Painter,r:Rect,rad:u8,c:Color32){p.rect_stroke(r,rad,Stroke::new(1_f32,c),StrokeKind::Inside);}
+fn panel(p:&Painter,r:Rect){fill(p,r,12,SURFACE);stroke(p,r,12,BORDER);}
+fn text(p:&Painter,x:f32,y:f32,s:impl ToString,size:f32,c:Color32){
+    let family=if size>=18.{FontFamily::Name("StudioSemibold".into())}else{FontFamily::Proportional}; p.text(pos2(x,y),Align2::LEFT_TOP,s,FontId::new(size,family),c);
+}
+fn centered(p:&Painter,r:Rect,s:impl ToString,size:f32,c:Color32){
+    p.text(r.center(),Align2::CENTER_CENTER,s,FontId::proportional(size),c);
+}
+fn line(p:&Painter,a:Pos2,b:Pos2,c:Color32){p.line_segment([a,b],Stroke::new(1_f32,c));}
+fn icon(p:&Painter,c:Pos2,kind:Icon,color:Color32,size:f32){
+    let s=size/20.;let pt=|x:f32,y:f32| c+vec2(x*s,y*s);
+    let st=Stroke::new(1.65f32,color);
+    let path=|points:&[(f32,f32)]|p.add(Shape::line(points.iter().map(|&(x,y)|pt(x,y)).collect(),st));
+    let r=|a:(f32,f32),b:(f32,f32),rad:u8|p.rect_stroke(Rect::from_min_max(pt(a.0,a.1),pt(b.0,b.1)),rad,st,StrokeKind::Middle);
+    match kind{
+        Icon::Logo=>{p.circle_stroke(c,8.*s,st);path(&[(-3.,-5.),(4.,-5.),(-2.,1.),(4.,1.),(-3.,7.)]);}
+        Icon::Sun=>{p.circle_stroke(c,4.*s,st);for i in 0..8{let t=i as f32*std::f32::consts::TAU/8.;p.line_segment([c+vec2(t.cos(),t.sin())*6.*s,c+vec2(t.cos(),t.sin())*9.*s],st);}}
+        Icon::Grid=>{for x in [-7.,2.]{for y in [-7.,2.]{r((x,y),(x+5.,y+5.),1);}}}
+        Icon::Folder=>{path(&[(-8.,-4.),(-4.,-4.),(-2.,-7.),(7.,-7.),(7.,6.),(-8.,6.),(-8.,-4.)]);path(&[(-5.,1.),(3.,1.)]);}
+        Icon::Settings=>{p.circle_stroke(c,4.*s,st);p.circle_stroke(c,8.*s,st);for i in 0..8{let a=i as f32*std::f32::consts::TAU/8.;p.line_segment([c+vec2(a.cos(),a.sin())*8.*s,c+vec2(a.cos(),a.sin())*10.*s],st);}}
+        Icon::Chip=>{r((-6.,-6.),(6.,6.),2);r((-2.,-2.),(2.,2.),1);for t in [-4.,0.,4.]{path(&[(t,-9.),(t,-6.)]);path(&[(t,6.),(t,9.)]);path(&[(-9.,t),(-6.,t)]);path(&[(6.,t),(9.,t)]);}}
+        Icon::Keyboard=>{r((-9.,-5.),(9.,5.),2);for y in [-2.,1.]{for x in [-6.,-3.,0.,3.,6.]{p.circle_filled(pt(x,y),0.85*s,color);}}path(&[(-3.,3.),(3.,3.)]);}
+        Icon::Lamp=>{path(&[(-5.,1.),(-7.,-3.),(-5.,-7.),(0.,-8.),(5.,-7.),(7.,-3.),(5.,1.),(3.,3.),(3.,6.),(-3.,6.),(-3.,3.),(-5.,1.)]);path(&[(-3.,9.),(3.,9.)]);}
+        Icon::Chevron=>{path(&[(-4.,-2.),(0.,3.),(4.,-2.)]);}
+        Icon::Plus=>{path(&[(-6.,0.),(6.,0.)]);path(&[(0.,-6.),(0.,6.)]);}
+        Icon::Check=>{path(&[(-6.,0.),(-2.,4.),(6.,-5.)]);}
+        Icon::Play=>{path(&[(-4.,-6.),(6.,0.),(-4.,6.),(-4.,-6.)]);}
+        Icon::Stop=>{r((-5.,-5.),(5.,5.),1);}
+        Icon::Shield=>{path(&[(-7.,-5.),(0.,-8.),(7.,-5.),(6.,2.),(0.,8.),(-6.,2.),(-7.,-5.)]);path(&[(-3.,0.),(-1.,3.),(4.,-3.)]);}
+        Icon::Reset=>{p.circle_stroke(c,6.5*s,st);path(&[(-8.,-7.),(-8.,-1.),(-2.,-1.)]);}
+    };
+}
+fn response(ui:&mut Ui,r:Rect,id:impl std::hash::Hash,label:&str,selected:bool,enabled:bool)->Response{
+    let a=ui.interact(r,ui.id().with(id),if enabled{Sense::click()}else{Sense::hover()});
+    a.widget_info(||WidgetInfo::selected(WidgetType::Button,enabled,selected,label));
+    a
+}
+fn pressed(ui:&Ui,a:&Response)->bool{
+    a.clicked() || (a.has_focus()&&ui.input(|i|i.key_pressed(Key::Enter)||i.key_pressed(Key::Space)))
+}
+fn button(ui:&mut Ui,r:Rect,id:impl std::hash::Hash,label:&str,kind:Option<Icon>,primary:bool,enabled:bool)->bool{
+    let a=response(ui,r,id,label,false,enabled);
+    let p=ui.painter();
+    fill(p,r,8,if !enabled{SURFACE}else if primary{if a.hovered(){Color32::from_rgb(158,209,249)}else{ACCENT}}else if a.hovered(){SOFT}else{Color32::from_rgb(27,35,45)});
+    stroke(p,r,8,if a.has_focus(){ACCENT}else if primary&&enabled{Color32::from_rgb(175,219,250)}else{BORDER});
+    let c=if primary&&enabled{ON_ACCENT}else if enabled{TEXT}else{QUIET};
+    if let Some(i)=kind{icon(p,pos2(r.left()+18.,r.center().y),i,c,16.);centered(p,r.translate(vec2(7.,0.)),label,13.5,c);}
+    else{centered(p,r,label,13.5,c);}
+    enabled&&pressed(ui,&a)
+}
+fn slider(ui:&mut Ui,r:Rect,id:&str,level:&mut f32,color:Color32)->bool{
+    let a=ui.interact(r,ui.id().with(id),Sense::click_and_drag());
+    a.widget_info(||WidgetInfo::slider(true,*level as f64,id));
+    let track=rect(r.left(),r.center().y-2.,r.width(),4.);
+    let mut change=false;
+    if a.clicked()||a.dragged(){if let Some(pos)=a.interact_pointer_pos(){*level=((pos.x-r.left())/r.width()).clamp(0.,1.);change=true;}}
+    if a.has_focus(){let delta=ui.input(|i|(i.key_pressed(Key::ArrowRight) as i32-i.key_pressed(Key::ArrowLeft) as i32) as f32*0.02);if delta!=0.{*level=(*level+delta).clamp(0.,1.);change=true;}}
+    let p=ui.painter();fill(p,track,2,BORDER);fill(p,rect(track.left(),track.top(),track.width()**level,4.),2,color);
+    let knob=pos2(track.left()+track.width()**level,track.center().y);
+    p.circle_filled(knob,7.,TEXT);p.circle_stroke(knob,7.,Stroke::new(1_f32,color));
+    if a.has_focus(){p.circle_stroke(knob,10.,Stroke::new(1_f32,ACCENT));}change
+}
+fn grad_mesh(p:&Painter,r:Rect,colors:[Color32;4]){
+    let mut m=Mesh::default();
+    for (pt,col) in [r.left_top(),r.right_top(),r.right_bottom(),r.left_bottom()].into_iter().zip(colors){m.colored_vertex(pt,col);}
+    m.add_triangle(0,1,2);m.add_triangle(0,2,3);p.add(Shape::mesh(m));
+}
+fn hue_bar(ui:&mut Ui,r:Rect,h:&mut f32)->bool{
+    let a=ui.interact(r,ui.id().with("hue"),Sense::click_and_drag());
+    a.widget_info(||WidgetInfo::slider(true,*h as f64,"Fargetone"));
+    let mut change=false;
+    if a.clicked()||a.dragged(){if let Some(pos)=a.interact_pointer_pos(){*h=((pos.x-r.left())/r.width()).clamp(0.,0.9999);change=true;}}
+    if a.has_focus(){let d=ui.input(|i|(i.key_pressed(Key::ArrowRight) as i32-i.key_pressed(Key::ArrowLeft) as i32) as f32*0.01);if d!=0.{*h=(*h+d).rem_euclid(1.);change=true;}}
+    let p=ui.painter();let bar=rect(r.left(),r.center().y-4.,r.width(),8.);
+    for i in 0..6{let s=i as f32/6.;let e=(i+1) as f32/6.;let col=hsv(s,1.,1.);let next=hsv(e,1.,1.);grad_mesh(p,rect(bar.left()+bar.width()*s,bar.top(),bar.width()/6.+0.1,8.),[col,next,next,col]);}
+    let pos=pos2(bar.left()+bar.width()**h,bar.center().y);
+    p.circle_filled(pos,8.,hsv(*h,0.95,1.));p.circle_stroke(pos,8.,Stroke::new(2_f32,TEXT));
+    if a.has_focus(){p.circle_stroke(pos,11.,Stroke::new(1_f32,ACCENT));}change
+}
+fn saturation(ui:&mut Ui,r:Rect,h:f32,s:&mut f32,v:&mut f32)->bool{
+    let a=ui.interact(r,ui.id().with("saturation"),Sense::click_and_drag());
+    a.widget_info(||WidgetInfo::labeled(WidgetType::Slider,true,"Metning og lysverdi, bruk piltaster"));
+    let mut change=false;
+    if a.clicked()||a.dragged(){if let Some(pos)=a.interact_pointer_pos(){(*s,*v)=point_sv(r,pos);change=true;}}
+    if a.has_focus(){let (dx,dy)=ui.input(|i|((i.key_pressed(Key::ArrowRight)as i32-i.key_pressed(Key::ArrowLeft)as i32)as f32*0.02,(i.key_pressed(Key::ArrowUp)as i32-i.key_pressed(Key::ArrowDown)as i32)as f32*0.02));if dx!=0.||dy!=0.{*s=(*s+dx).clamp(0.,1.);*v=(*v+dy).clamp(0.,1.);change=true;}}
+    let p=ui.painter();let cols=24;let rows=16;
+    let mut m=Mesh::default();
+    for y in 0..=rows{for x in 0..=cols{let u=x as f32/cols as f32;let t=y as f32/rows as f32;m.colored_vertex(pos2(r.left()+r.width()*u,r.top()+r.height()*t),hsv(h,u,1.-t));}}
+    for y in 0..rows{for x in 0..cols{let i=(y*(cols+1)+x)as u32;let j=i+(cols+1)as u32;m.add_triangle(i,i+1,j+1);m.add_triangle(i,j+1,j);}}
+    p.add(Shape::mesh(m));stroke(p,r,2,BORDER);
+    let at=sv_point(r,*s,*v);
+    p.circle_stroke(at,8.,Stroke::new(4_f32,Color32::from_black_alpha(100)));
+    p.circle_stroke(at,8.,Stroke::new(2_f32,TEXT));if a.has_focus(){stroke(p,r,2,ACCENT);}change
+}
+impl Studio {
+    fn edit(&mut self){self.hex=hex(self.draft.color());self.status="Utkast endret · ikke sendt til maskinvare".into();}
+    fn choose_target(&mut self,i:usize){self.target=i;self.active=false;if (self.target==0||self.target==3)&&self.draft.effect!=Effect::Ambience{self.draft.effect=Effect::Solid;}self.status=format!("Utkast for {}",DEVICES[i].0);}
+    fn load_profile(&mut self,i:usize){self.profile=i;self.draft=self.profiles[i].draft;if let Some(target)=self.profiles[i].target{self.target=target;}if (self.target==0||self.target==3)&&self.draft.effect!=Effect::Ambience{self.draft.effect=Effect::Solid;}self.edit();self.profile_menu=false;self.active=false;self.status=format!("Profilutkast «{}» valgt",self.profiles[i].name);}
+    fn preview_color(&self)->Color32{
+        if self.draft.effect==Effect::Ambience{
+            let t=if self.active&&self.live.is_none()&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.};
+            let [r,g,b]=rustrgb::scale(synthetic_screen(t).to_array()[..3].try_into().unwrap(),self.draft.brightness);
+            return Color32::from_rgb(r,g,b);
+        }
+        let p=self.draft.core(self.target);let t=if self.active&&!self.reduced_motion&&self.live.is_none(){self.started.elapsed().as_secs_f32()}else{0.};
+        let [r,g,b]=if self.active&&!self.reduced_motion&&self.live.is_none(){rustrgb::scale(p.frame(t),p.level as f32/100.)}else{rustrgb::scale(p.rgb,p.level as f32/100.)};Color32::from_rgb(r,g,b)
+    }
+    fn select_screen_ambience(&mut self)->bool{
+        if !screen_supported(self.target){self.status="Skjermstyring støttes foreløpig bare på USB-enheter.".into();return false;}
+        match rustrgb::builtin_profile(20,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.active=false;self.preset_open=false;self.status="Screen Ambience valgt som utkast · ingen skjermlesing".into();true},Err(e)=>{self.status=e.to_string();false}}
+    }
+    fn supports_animation(&self)->bool{
+        if self.target==0||self.target==3{return false;}
+        self.live.as_ref().map_or(true,|l|l.snapshot.target_capabilities(core_target(self.target)).2)
+    }
+    fn top_nav(&mut self,ui:&mut Ui,r:Rect){
+        fill(ui.painter(),r,0,Color32::from_rgb(24,30,38));
+        line(ui.painter(),pos2(r.left(),r.top()+1.),pos2(r.right(),r.top()+1.),Color32::from_rgb(42,54,66));
+        line(ui.painter(),r.left_bottom(),r.right_bottom(),BORDER);
+        let logo=rect(r.left()+16.,r.top()+10.,28.,28.);
+        fill(ui.painter(),logo,7,Color32::from_rgb(43,65,81));stroke(ui.painter(),logo,7,Color32::from_rgb(72,99,120));icon(ui.painter(),logo.center(),Icon::Logo,ACCENT,19.);
+        text(ui.painter(),logo.right()+9.,r.top()+15.,"RustRGB Studio",15.,TEXT);
+        let tab_w=if r.width()<980.{99.}else{108.};let start=r.left()+201.;
+        for (i,(tab,ic,label)) in [(Tab::Lighting,Icon::Sun,"Belysning"),(Tab::Devices,Icon::Grid,"Enheter"),(Tab::Profiles,Icon::Folder,"Profiler"),(Tab::Settings,Icon::Settings,"Innstillinger")].into_iter().enumerate(){
+            let q=rect(start+i as f32*(tab_w+4.),r.top()+5.,tab_w,38.);let sel=self.tab==tab;
+            let a=response(ui,q,("nav-tab",i),label,sel,true);
+            if a.hovered()||sel{fill(ui.painter(),q,7,if sel{Color32::from_rgb(39,52,65)}else{SURFACE});}
+            if sel{fill(ui.painter(),rect(q.left()+9.,q.bottom()-2.,q.width()-18.,2.),1,ACCENT);}
+            if a.has_focus(){stroke(ui.painter(),q,7,ACCENT);}
+            icon(ui.painter(),pos2(q.left()+15.,q.center().y),ic,if sel{ACCENT}else{MUTED},16.);
+            text(ui.painter(),q.left()+29.,q.top()+10.,label,12.5,if sel{TEXT}else{MUTED});
+            if pressed(ui,&a){self.tab=tab;self.profile_menu=false;}a.on_hover_text(label);
+        }
+        let badge=rect(r.right()-112.,r.top()+11.,96.,26.);
+        fill(ui.painter(),badge,6,Color32::from_rgb(29,41,48));stroke(ui.painter(),badge,6,Color32::from_rgb(49,74,87));centered(ui.painter(),badge,if self.live.is_some(){"LIVE MODE"}else{"UI PREVIEW"},10.5,ACCENT);
+    }
+    fn sidebar(&mut self,ui:&mut Ui,r:Rect){
+        fill(ui.painter(),r,0,NAV);line(ui.painter(),r.right_top(),r.right_bottom(),BORDER);
+        let x=r.left()+18.;
+        text(ui.painter(),x,r.top()+21.,"Enheter",20.,TEXT);
+        text(ui.painter(),x,r.top()+48.,"Velg mål for utkast",12.,QUIET);
+        text(ui.painter(),x,r.top()+83.,if self.live.is_some(){"SISTE SØK"}else{"ILLUSTRATIV LISTE"},10.8,QUIET);
+        let count=rect(r.right()-44.,r.top()+78.,26.,22.);fill(ui.painter(),count,6,SOFT);centered(ui.painter(),count,"3",11.,MUTED);
+        for (row,i) in [1usize,2,3,4,0].into_iter().enumerate(){let (name,sub,ic)=&DEVICES[i];
+            let q=rect(x-5.,r.top()+105.+row as f32*55.,r.width()-26.,47.);
+            let sel=self.target==i;
+            let a=response(ui,q,("device",i),name,sel,true);
+            if sel||a.hovered(){fill(ui.painter(),q,8,if sel{SOFT}else{SURFACE});if sel{stroke(ui.painter(),q,8,BORDER);fill(ui.painter(),rect(q.left(),q.top()+8.,3.,36.),1,ACCENT);}}
+            icon(ui.painter(),pos2(q.left()+22.,q.center().y),*ic,if sel{ACCENT}else{MUTED},19.);
+            text(ui.painter(),q.left()+40.,q.top()+7.,name,13.,if sel{TEXT}else{MUTED});
+            let desc=self.live.as_ref().map_or_else(||sub.to_string(),|l|if i==0{"Kun godkjente mål".into()}else if i==4{"MSI + HyperX".into()}else{l.state_text(i-1).into()});text(ui.painter(),q.left()+40.,q.top()+26.,desc,12.,QUIET);
+            if pressed(ui,&a){self.choose_target(i);self.tab=Tab::Lighting;}
+        }
+        let y=r.top()+397.;
+        line(ui.painter(),pos2(x,y),pos2(r.right()-17.,y),BORDER);
+        text(ui.painter(),x,y+18.,"PROFILER",11.,QUIET);
+        for i in 0..self.profiles.len().min(4){
+            let q=rect(x-3.,y+41.+i as f32*34.,r.width()-27.,30.);
+            let name=self.profiles[i].name.clone();
+            let a=response(ui,q,("profile-side",i),&name,self.profile==i,true);
+            if a.hovered()||self.profile==i{fill(ui.painter(),q,6,SOFT);}
+            ui.painter().circle_filled(pos2(q.left()+12.,q.center().y),5.,self.profiles[i].draft.color());
+            text(ui.painter(),q.left()+25.,q.top()+5.,name,12.5,MUTED);
+            if self.profile==i{icon(ui.painter(),pos2(q.right()-13.,q.center().y),Icon::Check,ACCENT,13.);}
+            if pressed(ui,&a){self.load_profile(i);}
+        }
+        let bottom=rect(x-3.,r.bottom()-52.,r.width()-27.,34.);
+        fill(ui.painter(),bottom,7,Color32::from_rgb(25,36,44));stroke(ui.painter(),bottom,7,BORDER);
+        ui.painter().circle_filled(pos2(bottom.left()+14.,bottom.center().y),3.5,ACCENT);
+        text(ui.painter(),bottom.left()+25.,bottom.top()+9.,if self.live.is_some(){"LOKAL KONTROLL"}else{"LOKAL UI-PROTOTYPE"},10.5,MUTED);
+    }
+    fn header(&mut self,ui:&mut Ui,r:Rect){
+        let title=match self.tab{Tab::Lighting if self.target==1&&r.width()>720.=>"MSI B760M Gaming Plus WiFi",Tab::Lighting=>DEVICES[self.target].0,Tab::Devices=>"Enheter",Tab::Profiles=>"Profiler",Tab::Settings=>"Innstillinger"};
+        text(ui.painter(),r.left(),r.top()+3.,if self.tab==Tab::Lighting{"BELYSNING  /  FORHÅNDSVISNING"}else{"STUDIO  /  FORHÅNDSVISNING"},10.5,QUIET);
+        text(ui.painter(),r.left(),r.top()+21.,title,if r.width()>720.{23.5}else{22.},TEXT);
+        let q=rect(r.right()-137.,r.top()+21.,137.,32.);
+        let name=self.profiles[self.profile].name.clone();
+        let a=response(ui,q,"top-profile",&format!("Profil {name}"),self.profile_menu,true);
+        fill(ui.painter(),q,8,if a.hovered()||self.profile_menu{SOFT}else{SURFACE});stroke(ui.painter(),q,8,BORDER);
+        ui.painter().circle_filled(pos2(q.left()+15.,q.center().y),5.,self.draft.color());
+        text(ui.painter(),q.left()+27.,q.top()+10.,name,13.,TEXT);
+        icon(ui.painter(),pos2(q.right()-16.,q.center().y),Icon::Chevron,MUTED,16.);
+        if pressed(ui,&a){self.profile_menu=!self.profile_menu;}
+    }
+    fn profile_dropdown(&mut self,ui:&mut Ui,header:Rect){
+        if !self.profile_menu{return;}
+        let y=header.top()+64.;let x=header.right()-175.;
+        let h=(self.profiles.len().min(6) as f32*36.+12.).max(48.);
+        // Foreground area is independent from underlying controls.
+        Area::new(Id::new("profile-dropdown")).order(Order::Foreground).fixed_pos(pos2(x,y)).show(ui.ctx(),|ui|{
+            let (r,_)=ui.allocate_exact_size(vec2(175.,h),Sense::hover());
+            panel(ui.painter(),r);
+            for i in 0..self.profiles.len().min(6){
+                let q=rect(r.left()+6.,r.top()+6.+i as f32*36.,163.,32.);
+                let name=self.profiles[i].name.clone();
+                if button(ui,q,("profile-menu",i),&name,None,self.profile==i,true){self.load_profile(i);}
+            }
+        });
+    }
+    fn ambience_editor(&mut self,ui:&mut Ui,r:Rect){
+        let card=rect(r.center().x-r.width().min(775.)/2.,r.top(),r.width().min(775.),(r.height()-126.).min(325.));
+        let controls=rect(card.left(),card.bottom()+18.,card.width(),108.);
+        panel(ui.painter(),card);panel(ui.painter(),controls);
+        let support=screen_supported(self.target);
+        let x=card.left()+23.;let y=card.top()+17.;
+        text(ui.painter(),x,y,"Screen Ambience",19.,TEXT);
+        text(ui.painter(),x,y+27.,"Lysene følger fargene på skjermen",12.5,MUTED);
+        let sel=rect(card.right()-145.,card.top()+17.,122.,30.);
+        if button(ui,sel,"ambience-preset","Velg preset",Some(Icon::Chevron),false,true){self.preset_open=true;}
+        let w=(card.width()*0.51).min(350.);let h=(card.height()-160.).clamp(118.,165.);
+        let monitor=rect(x,y+57.,w,h);
+        fill(ui.painter(),monitor,10,Color32::from_rgb(16,21,28));stroke(ui.painter(),monitor,10,BORDER);
+        let observed=self.live.as_ref().filter(|l|l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target==Some(core_target(self.target))).and_then(|l|l.snapshot.screen_ambience_last_rgb);let c=observed.map_or_else(||self.preview_color(),|[r,g,b]|Color32::from_rgb(r,g,b));let inner=monitor.shrink2(vec2(6.,6.));
+        fill(ui.painter(),inner,6,c);
+        // Uniform example color only: no screenshot, image, or captured pixels.
+        ui.painter().text(inner.center(),Align2::CENTER_CENTER,if observed.is_some(){"SIST SENDT FARGE"}else{"EKSEMPELFARGE"},FontId::proportional(12.),if c.r() as u32*299+c.g() as u32*587+c.b() as u32*114>133000{ON_ACCENT}else{TEXT});
+        let stand=rect(monitor.center().x-3.,monitor.bottom(),6.,10.);fill(ui.painter(),stand,2,BORDER);
+        fill(ui.painter(),rect(monitor.center().x-30.,stand.bottom(),60.,3.),1,BORDER);
+        let rx=monitor.right()+28.;let rw=card.right()-23.-rx;
+        text(ui.painter(),rx,monitor.top()+2.,"KILDE",10.5,QUIET);
+        text(ui.painter(),rx,monitor.top()+20.,"Primærskjerm",16.,TEXT);
+        text(ui.painter(),rx,monitor.top()+44.,"Hele skjermen – én farge",12.,MUTED);
+        text(ui.painter(),rx,monitor.top()+72.,"MÅL",10.5,QUIET);
+        text(ui.painter(),rx,monitor.top()+90.,DEVICES[self.target].0,13.5,TEXT);
+        if support{
+            let status=if self.live.is_none(){"Eksempelfarger – skjermen leses ikke."}else if observed.is_some(){"Sendt farge · ikke fysisk bekreftet."}else{"Bruk starter lokal skjermlesing."};
+            let p=ui.painter().with_clip_rect(rect(rx,monitor.top()+116.,rw,32.));
+            text(&p,rx,monitor.top()+116.,status,11.5,MUTED);
+        }else{
+            let p=ui.painter().with_clip_rect(rect(rx,monitor.top()+116.,rw,37.));
+            text(&p,rx,monitor.top()+116.,"Velg MSI, HyperX eller Begge USB.",12.5,ACCENT);
+            text(&p,rx,monitor.top()+133.,"Govee og Alle støttes ikke.",11.5,MUTED);
+        }
+        line(ui.painter(),pos2(x,card.bottom()-44.),pos2(card.right()-23.,card.bottom()-44.),BORDER);
+        icon(ui.painter(),pos2(x+9.,card.bottom()-22.),Icon::Shield,MUTED,16.);
+        let copy=if support{"Lokal, midlertidig fargeanalyse · ingen bilder lagres eller sendes."}else{"Skjermstyring støttes foreløpig bare på USB-enheter."};
+        text(ui.painter(),x+24.,card.bottom()-30.,copy,12.,MUTED);
+        let cx=controls.left()+18.;let cy=controls.top()+14.;let cw=controls.width()-36.;
+        let each=(cw-34.)/2.;
+        text(ui.painter(),cx,cy,"Intensitet",14.,TEXT);
+        ui.painter().text(pos2(cx+each,cy),Align2::RIGHT_TOP,format!("{}%",(self.draft.brightness*100.).round()as u32),FontId::proportional(12.),MUTED);
+        if slider(ui,rect(cx,cy+26.,each,22.),"Intensitet",&mut self.draft.brightness,ACCENT){
+            self.draft.brightness=self.draft.brightness.max(0.01);self.status="Intensitet endret i utkast".into();
+        }
+        text(ui.painter(),cx,cy+69.,"Jevn farge på hele enheten",11.5,QUIET);
+        let rx2=cx+each+34.;
+        line(ui.painter(),pos2(rx2-17.,cy+2.),pos2(rx2-17.,controls.bottom()-17.),BORDER);
+        text(ui.painter(),rx2,cy,"Fast utjevning",14.,TEXT);
+        text(ui.painter(),rx2,cy+31.,"Rolige overganger mellom skjermfarger",12.,MUTED);
+        text(ui.painter(),rx2,cy+69.,"Primærskjerm · maks 5 Hz",11.5,QUIET);
+    }
+    fn lighting(&mut self,ui:&mut Ui,r:Rect){
+        if self.draft.effect==Effect::Ambience{self.ambience_editor(ui,r);return;}
+        let gap=18.;let effect_h=108.;
+        let card=rect(r.center().x-r.width().min(775.)/2.,r.top(),r.width().min(775.),(r.height()-effect_h-gap).min(325.));
+        let control=rect(card.left(),card.bottom()+gap,card.width(),effect_h);
+        panel(ui.painter(),card);panel(ui.painter(),control);
+        let pad=23.;let lx=card.left()+pad;let ly=card.top()+17.;
+        line(ui.painter(),pos2(card.left()+14.,card.top()+2.),pos2(card.right()-14.,card.top()+2.),Color32::from_rgb(63,84,100));
+        text(ui.painter(),lx,ly,"Fargestudio",19.,TEXT);
+        text(ui.painter(),lx,ly+29.,format!("Farge · {}",DEVICES[self.target].0),12.,MUTED);
+        let usable=card.width()-pad*2.;let sv_w=(usable*0.55-13.).min(350.);let sv_h=(card.height()-160.).clamp(118.,165.);
+        let picker=rect(lx,ly+48.,sv_w,sv_h);
+        let sx=picker.right()+28.;let sw=(card.right()-pad-sx).min(225.);
+        let swatch=rect(sx,picker.top(),sw,(sv_h*0.48).clamp(60.,76.));
+        let changed=saturation(ui,picker,self.draft.h,&mut self.draft.s,&mut self.draft.v);
+        let hue=rect(lx,picker.bottom()+8.,picker.width(),22.);
+        let hc=hue_bar(ui,hue,&mut self.draft.h);if changed||hc{self.edit();}
+        let c=self.draft.color();let contrast=if (c.r() as u32*299+c.g()as u32*587+c.b()as u32*114)/1000>133{Color32::from_rgb(18,40,53)}else{TEXT};
+        fill(ui.painter(),swatch,10,c);stroke(ui.painter(),swatch,10,Color32::from_white_alpha(70));
+        text(ui.painter(),sx+13.,swatch.top()+11.,"Valgt farge",12.,contrast);
+        text(ui.painter(),sx+13.,swatch.top()+31.,format!("#{}",hex(c)),21.,contrast);
+        let field=rect(sx,swatch.bottom()+9.,sw,30.);
+        fill(ui.painter(),field,6,Color32::from_rgb(22,30,40));stroke(ui.painter(),field,6,BORDER);
+        text(ui.painter(),field.left()+9.,field.top()+8.,"HEX",10.5,MUTED);
+        text(ui.painter(),field.left()+50.,field.top()+5.,"#",14.,MUTED);
+        let input=rect(field.left()+60.,field.top()+3.,field.width()-65.,25.);
+        let hex_edit=ui.put(input,TextEdit::singleline(&mut self.hex).font(FontId::monospace(13.5)).text_color(TEXT).frame(false).hint_text("RRGGBB").char_limit(7));
+        if hex_edit.changed(){if let Some(color)=parse_hex(&self.hex){let (h,s,v)=rgb_hsv(color);self.draft.h=h;self.draft.s=s;self.draft.v=v;self.status="Utkast endret · ikke sendt til maskinvare".into();}}
+        if hex_edit.lost_focus()&&parse_hex(&self.hex).is_none(){self.hex=hex(self.draft.color());}
+        let channel_y=field.bottom()+8.;let cw=(sw-8.)/3.;
+        for (i,(label,value)) in [("R",c.r()),("G",c.g()),("B",c.b())].into_iter().enumerate(){
+            let q=rect(sx+i as f32*(cw+4.),channel_y,cw,29.);
+            fill(ui.painter(),q,6,SOFT);stroke(ui.painter(),q,6,BORDER);
+            text(ui.painter(),q.left()+7.,q.top()+8.,label,10.5,MUTED);
+            ui.painter().text(pos2(q.right()-7.,q.center().y),Align2::RIGHT_CENTER,value,FontId::monospace(12.),TEXT);
+        }
+        let palette_y=card.bottom()-56.;
+        let sep=palette_y-7.;line(ui.painter(),pos2(lx,sep),pos2(card.right()-pad,sep),BORDER);
+        text(ui.painter(),lx,palette_y,"Hurtigpalett",12.5,TEXT);
+        let spacing=((picker.width()-5.)/7.).clamp(30.,47.);
+        let mut x=lx;
+        for (i,(color,name)) in PALETTE.iter().enumerate(){
+            let q=rect(x,palette_y+21.,28.,28.);let sel=self.draft.color()==*color;let a=response(ui,q,("palette",i),name,sel,true);
+            ui.painter().circle_filled(q.center(),11.5,*color);
+            if a.hovered()||sel||a.has_focus(){ui.painter().circle_stroke(q.center(),14.,Stroke::new(1.6f32,ACCENT));}
+            if pressed(ui,&a){let (h,s,v)=rgb_hsv(*color);self.draft.h=h;self.draft.s=s;self.draft.v=v;self.edit();}
+            a.on_hover_text(*name);x+=spacing;
+        }
+        text(ui.painter(),sx,palette_y,"Forhåndsinnstillinger",12.5,TEXT);
+        let reset=rect(sx,palette_y+20.,sw,30.);
+        if button(ui,reset,"open-presets","Velg preset",Some(Icon::Chevron),false,true){self.preset_open=true;}
+        let cx=control.left()+18.;let cy=control.top()+13.;let cwr=control.width()-36.;
+        let seg_w=cwr*0.53-9.;
+        text(ui.painter(),cx,cy,"Effekt",15.,TEXT);
+        let can_animate=self.supports_animation();
+        let bw=(seg_w-18.)/4.;
+        for (i,e) in [Effect::Solid,Effect::Breathe,Effect::Rainbow,Effect::Cycle].into_iter().enumerate(){
+            let q=rect(cx+i as f32*(bw+6.),cy+25.,bw,32.);
+            let enabled=e==Effect::Solid||can_animate;
+            let a=response(ui,q,("effect",i),e.label(),self.draft.effect==e,enabled);
+            fill(ui.painter(),q,7,if self.draft.effect==e{Color32::from_rgb(47,72,91)}else if a.hovered()&&enabled{SOFT}else{SURFACE});
+            stroke(ui.painter(),q,7,if self.draft.effect==e{Color32::from_rgb(94,144,177)}else{BORDER});
+            centered(ui.painter(),q,e.label(),13.,if !enabled{QUIET}else if self.draft.effect==e{TEXT}else{MUTED});
+            if enabled&&pressed(ui,&a){self.draft.effect=e;self.active=false;self.status="Effekt valgt i utkast".into();}
+        }
+        text(ui.painter(),cx,cy+69.,if can_animate{"USB-effekter · kun utkast"}else if self.target==0||self.target==3{"Govee · kun fast farge"}else{"Søk på nytt for effekter"},11.,QUIET);
+        let rx=cx+seg_w+23.;let rw=control.right()-18.-rx;
+        line(ui.painter(),pos2(rx-12.,cy+4.),pos2(rx-12.,control.bottom()-16.),BORDER);
+        text(ui.painter(),rx,cy,"Lysstyrke",12.5,TEXT);
+        ui.painter().text(pos2(control.right()-18.,cy),Align2::RIGHT_TOP,format!("{}%",(self.draft.brightness*100.).round()as u32),FontId::proportional(12.),MUTED);
+        if slider(ui,rect(rx,cy+19.,rw,18.),"Lysstyrke",&mut self.draft.brightness,ACCENT){self.draft.brightness=self.draft.brightness.max(0.01);self.status="Lysstyrke endret i utkast".into();}
+        let yy=cy+48.;let speed_on=can_animate&&self.draft.effect!=Effect::Solid;
+        text(ui.painter(),rx,yy,"Hastighet",12.5,if speed_on{TEXT}else{QUIET});
+        if speed_on{ui.painter().text(pos2(control.right()-18.,yy),Align2::RIGHT_TOP,format!("{:.2}×",0.25+self.draft.speed*1.75),FontId::proportional(12.),MUTED);if slider(ui,rect(rx,yy+19.,rw,18.),"Hastighet",&mut self.draft.speed,ACCENT){self.status="Hastighet endret i utkast".into();}}
+        else{fill(ui.painter(),rect(rx,yy+26.,rw,4.),2,BORDER);ui.painter().circle_filled(pos2(rx+rw*self.draft.speed,yy+28.),6.,QUIET);}
+    }
+    fn live_devices(&mut self,ui:&mut Ui,r:Rect){
+        let Some(l)=self.live.as_mut() else{return;};
+        let mut chosen=None;
+        let setup=rect(r.left(),r.top(),r.width(),111.);panel(ui.painter(),setup);
+        text(ui.painter(),setup.left()+16.,setup.top()+13.,"Lokal OpenRGB",17.,TEXT);
+        text(ui.painter(),setup.left()+16.,setup.top()+37.,if l.snapshot.attached{"Verifisert eksisterende backend · ekstern prosess beholdes"}else{"Start offisiell OpenRGB manuelt på 127.0.0.1:6742."},12.,MUTED);
+        let path=rect(setup.left()+16.,setup.top()+63.,setup.width()-264.,30.);
+        fill(ui.painter(),path,6,SOFT);stroke(ui.painter(),path,6,BORDER);
+        let editable=l.idle()&&!l.snapshot.attached;ui.put(path.shrink2(vec2(7.,4.)),TextEdit::singleline(&mut l.path).frame(false).text_color(TEXT).hint_text("Velg OpenRGB.exe").interactive(editable));
+        if button(ui,rect(path.right()+8.,path.top(),66.,30.),"browse-backend","Velg fil",None,false,l.idle()&&!l.snapshot.attached){if let Some(p)=live::choose_exe(){l.path=p;}}
+        if button(ui,rect(path.right()+82.,path.top(),81.,30.),"connect-backend",if l.snapshot.attached{"Koble fra"}else{"Koble til"},None,false,l.idle()&&(l.snapshot.attached||!l.path.trim().is_empty())){
+            if l.snapshot.attached{l.submit(Command::Disconnect);}else{l.connect();}
+        }
+        if button(ui,rect(setup.right()-78.,path.top(),62.,30.),"manual-scan","Søk",Some(Icon::Reset),true,l.idle()){l.submit(Command::Scan);}
+        text(ui.painter(),r.left()+2.,setup.bottom()+11.,l.scan_age(),12.,QUIET);
+        for i in 1..=3{
+            let q=rect(r.left(),setup.bottom()+34.+(i-1)as f32*78.,r.width(),68.);panel(ui.painter(),q);
+            let d=&l.snapshot.devices[i-1];
+            let ic=rect(q.left()+12.,q.top()+14.,37.,37.);fill(ui.painter(),ic,8,SOFT);icon(ui.painter(),ic.center(),DEVICES[i].2,ACCENT,20.);
+            text(ui.painter(),q.left()+61.,q.top()+10.,DEVICES[i].0,15.,TEXT);
+            text(ui.painter(),q.left()+61.,q.top()+31.,format!("{} · {}",l.state_text(i-1),DEVICES[i].1),11.5,MUTED);
+            let detail=match (d.zones,d.leds){(Some((a,b)),Some(n))=>format!("{a}/{b} soner · {n} logiske LED · {}",d.detail),_=>d.detail.clone()};
+            let p=ui.painter().with_clip_rect(rect(q.left()+61.,q.top()+47.,q.width()-160.,18.));
+            text(&p,q.left()+61.,q.top()+47.,detail,10.8,QUIET);
+            if button(ui,rect(q.right()-88.,q.center().y-15.,75.,30.),("live-target",i),"Utkast",None,false,true){chosen=Some(i);}
+        }
+        if let Some(i)=chosen{self.choose_target(i);self.tab=Tab::Lighting;}
+    }
+    fn device_view(&mut self,ui:&mut Ui,r:Rect){
+        if self.live.is_some(){self.live_devices(ui,r);return;}
+        let p=ui.painter();text(p,r.left(),r.top(),"Velg mål for et lokalt utkast.",14.,MUTED);
+        for i in 1..=3{
+            let q=rect(r.left(),r.top()+39.+(i-1)as f32*113.,r.width(),98.);panel(ui.painter(),q);
+            let ic=rect(q.left()+18.,q.top()+20.,51.,51.);fill(ui.painter(),ic,11,SOFT);icon(ui.painter(),ic.center(),DEVICES[i].2,ACCENT,26.);
+            text(ui.painter(),q.left()+86.,q.top()+16.,DEVICES[i].0,19.,TEXT);
+            text(ui.painter(),q.left()+86.,q.top()+42.,DEVICES[i].1,12.5,MUTED);
+            text(ui.painter(),q.left()+86.,q.top()+64.,if i==3{"Kun fast farge · visuell demo"}else{"USB · visuell demo"},11.5,QUIET);
+            let b=rect(q.right()-125.,q.center().y-18.,109.,36.);
+            if button(ui,b,("edit-target",i),"Rediger",Some(Icon::Chevron),false,true){self.choose_target(i);self.tab=Tab::Lighting;}
+        }
+        let q=rect(r.left(),r.bottom()-50.,r.width(),50.);fill(ui.painter(),q,8,SOFT);
+        icon(ui.painter(),pos2(q.left()+22.,q.center().y),Icon::Shield,MUTED,18.);
+        text(ui.painter(),q.left()+40.,q.top()+16.,"Modellnavn fra prosjektet. Ingen live-status eller maskinvaretilkobling.",12.,MUTED);
+    }
+    fn profile_view(&mut self,ui:&mut Ui,r:Rect){
+        let is_live=self.live.is_some();
+        text(ui.painter(),r.left(),r.top(),if is_live{"Profiler er utkast. Bruk krever egen bekreftelse."}else{"Profiler lagres kun i minnet mens demoen kjører."},13.5,MUTED);
+        if is_live{
+            let enabled=self.live.as_ref().is_some_and(|l|l.idle());
+            if button(ui,rect(r.right()-106.,r.top()-5.,106.,29.),"load-saved","Åpne lagrede",None,false,enabled){
+                match rustrgb::load_profiles(){
+                    Ok(list)=>{self.profiles.truncate(4);for(name,p)in list{self.profiles.push(Profile{name,draft:Draft::from_core(p),target:Some(ui_target(p.target))});}self.profile=0;self.profile_page=0;self.status="Lagrede profiler åpnet. Ingen lys sendt.".into();},
+                    Err(e)=>self.status=e.to_string(),
+                }
+            }
+        }
+        let cols=2;let w=(r.width()-14.)/2.;let start=self.profile_page*6;
+        for i in start..(start+6).min(self.profiles.len()){
+            let j=i-start;let q=rect(r.left()+(j%cols)as f32*(w+14.),r.top()+38.+(j/cols)as f32*75.,w,64.);
+            panel(ui.painter(),q);let a=response(ui,q,("profile-card",i),&self.profiles[i].name,self.profile==i,true);
+            fill(ui.painter(),rect(q.left()+10.,q.top()+10.,43.,44.),7,self.profiles[i].draft.color());
+            let p=ui.painter().with_clip_rect(rect(q.left()+65.,q.top()+8.,q.width()-74.,26.));text(&p,q.left()+65.,q.top()+12.,&self.profiles[i].name,15.,TEXT);
+            text(ui.painter(),q.left()+65.,q.top()+37.,format!("#{}",hex(self.profiles[i].draft.color())),11.5,QUIET);
+            if self.profile==i||a.hovered(){stroke(ui.painter(),q,10,ACCENT);}
+            if pressed(ui,&a){self.load_profile(i);self.tab=Tab::Lighting;}
+        }
+        let pages=self.profiles.len().div_ceil(6).max(1);let y=r.bottom()-125.;
+        if pages>1{
+            if button(ui,rect(r.left(),y-33.,65.,26.),"prev","Forrige",None,false,self.profile_page>0){self.profile_page-=1;}
+            text(ui.painter(),r.left()+76.,y-27.,format!("Side {} / {pages}",self.profile_page+1),11.5,MUTED);
+            if button(ui,rect(r.right()-65.,y-33.,65.,26.),"next","Neste",None,false,self.profile_page+1<pages){self.profile_page+=1;}
+        }
+        let q=rect(r.left(),r.bottom()-105.,r.width(),105.);panel(ui.painter(),q);
+        text(ui.painter(),q.left()+17.,q.top()+13.,"Nytt profilutkast",16.,TEXT);text(ui.painter(),q.left()+17.,q.top()+36.,if is_live{"Lagrer et nytt navn lokalt, uten lyskommando."}else{"Lagrer bare i demominnet."},12.,MUTED);
+        let f=rect(q.left()+17.,q.top()+61.,q.width()-151.,31.);fill(ui.painter(),f,6,SOFT);stroke(ui.painter(),f,6,BORDER);
+        ui.put(f.shrink2(vec2(8.,4.)),TextEdit::singleline(&mut self.profile_name).text_color(TEXT).frame(false).hint_text("Navn på profil").char_limit(32));
+        let enabled=!self.profile_name.trim().is_empty()&&(self.draft.effect!=Effect::Ambience||screen_supported(self.target))&&if is_live{self.live.as_ref().is_some_and(|l|l.idle())}else{self.profiles.len()<32};
+        if button(ui,rect(q.right()-122.,q.top()+61.,105.,31.),"save-profile","Lagre ny",Some(Icon::Plus),true,enabled){
+            let name=self.profile_name.trim().to_owned();
+            if is_live{
+                let result=(||->std::io::Result<()>{
+                    let name=rustrgb::profile_name(&name)?;let mut existing=rustrgb::load_profiles()?;
+                    if rustrgb::profile_index(&existing,&name).is_some(){return Err(std::io::Error::other("Navnet finnes. Velg et nytt navn; ingen overskriving."));}
+                    if existing.len()>=rustrgb::PROFILE_LIMIT{return Err(std::io::Error::other("Maks antall lagrede profiler."));}
+                    let p=self.draft.core(self.target).validate()?;existing.push((name,p));rustrgb::save_profiles(&existing)?;
+                    self.profiles.truncate(4);for(name,p)in existing{self.profiles.push(Profile{name,draft:Draft::from_core(p),target:Some(ui_target(p.target))});}
+                    self.profile=self.profiles.len()-1;self.profile_page=self.profile/6;self.profile_name.clear();Ok(())
+                })();
+                self.status=result.map_or_else(|e|e.to_string(),|_|"Ny profil lagret lokalt · ingen lys sendt".into());
+                if let Some(l)=self.live.as_mut(){l.feedback=self.status.clone();}
+            }else{
+                self.profiles.push(Profile{name:name.clone(),draft:self.draft,target:Some(self.target)});self.profile=self.profiles.len()-1;self.profile_page=self.profile/6;self.profile_name.clear();self.status=format!("«{name}» lagret i demominnet");
+            }
+        }
+    }
+    fn preset_modal(&mut self,ctx:&Context){
+        if !self.preset_open{return;}
+        let mut choice=None;let mut choose_screen=false;
+        let can_animate=self.supports_animation();
+        let modal=Modal::new(Id::new("preset-picker")).show(ctx,|ui|{
+            ui.set_width(330.);ui.heading("Forhåndsinnstillinger");ui.label("Velg fargeutkast. Ingen enheter styres.");
+            ui.add_space(8.);
+            ScrollArea::vertical().max_height(340.).show(ui,|ui|{
+                ui.label(RichText::new("SKJERM").size(11.).color(QUIET));
+                let supported=screen_supported(self.target);
+                let (r,_)=ui.allocate_exact_size(vec2(310.,39.),Sense::hover());
+                let a=response(ui,r,"screen-ambience-preset","Screen Ambience",self.draft.effect==Effect::Ambience,supported);
+                if a.hovered()&&supported{fill(ui.painter(),r,6,SOFT);}
+                icon(ui.painter(),pos2(r.left()+15.,r.center().y),Icon::Sun,if supported{ACCENT}else{QUIET},17.);
+                text(ui.painter(),r.left()+33.,r.top()+3.,"Screen Ambience",13.,if supported{TEXT}else{QUIET});
+                text(ui.painter(),r.left()+33.,r.top()+20.,if supported{"Primærskjerm · én farge"}else{"Kun MSI / HyperX / Begge USB"},11.,QUIET);
+                if supported&&pressed(ui,&a){choose_screen=true;}
+                ui.separator();ui.label(RichText::new("FARGER OG EFFEKTER").size(11.).color(QUIET));
+                for (i,(name,color,_,effect,_)) in rustrgb::BUILTIN.iter().enumerate(){if *effect==4{continue;}
+                    let enabled=*effect==0||can_animate;
+                    let (r,_)=ui.allocate_exact_size(vec2(310.,32.),Sense::hover());
+                    let a=response(ui,r,("preset-option",i),name,false,enabled);
+                    if a.hovered()&&enabled{fill(ui.painter(),r,6,SOFT);}
+                    ui.painter().circle_filled(pos2(r.left()+15.,r.center().y),8.,Color32::from_rgb(color[0],color[1],color[2]));
+                    text(ui.painter(),r.left()+34.,r.top()+7.,name,13.,if enabled{TEXT}else{QUIET});
+                    if *effect!=0{text(ui.painter(),r.right()-76.,r.top()+8.,"USB-effekt",10.5,QUIET);}
+                    if enabled&&pressed(ui,&a){choice=Some(i);}
+                }
+            });ui.add_space(8.);if ui.button("Lukk").clicked(){self.preset_open=false;}
+        });
+        if modal.should_close(){self.preset_open=false;}
+        if choose_screen{self.select_screen_ambience();}
+        if let Some(i)=choice{match rustrgb::builtin_profile(i,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.edit();self.active=false;self.status="Preset valgt · ingen lys sendt".into();},Err(e)=>self.status=e.to_string()}self.preset_open=false;}
+    }
+    fn settings_view(&mut self,ui:&mut Ui,r:Rect){
+        let q=rect(r.left(),r.top(),r.width(),146.);panel(ui.painter(),q);
+        text(ui.painter(),q.left()+20.,q.top()+15.,"Tilgjengelighet",19.,TEXT);
+        text(ui.painter(),q.left()+20.,q.top()+52.,"Redusert bevegelse",14.5,TEXT);
+        text(ui.painter(),q.left()+20.,q.top()+77.,"Viser statisk farge også når effekten er aktiv.",12.,MUTED);
+        let t=rect(q.right()-72.,q.top()+47.,47.,27.);
+        let a=response(ui,t,"reduced-motion","Redusert bevegelse",self.reduced_motion,true);
+        fill(ui.painter(),t,13,if self.reduced_motion{ACCENT}else{SOFT});stroke(ui.painter(),t,13,BORDER);
+        ui.painter().circle_filled(pos2(if self.reduced_motion{t.right()-14.}else{t.left()+14.},t.center().y),10.,TEXT);
+        if pressed(ui,&a){self.reduced_motion=!self.reduced_motion;self.status="Tilgjengelighetsvalg oppdatert i demoen".into();}
+        let b=rect(r.left(),q.bottom()+14.,r.width(),170.);panel(ui.painter(),b);
+        text(ui.painter(),b.left()+20.,b.top()+17.,"Om RustRGB Studio",19.,TEXT);
+        text(ui.painter(),b.left()+20.,b.top()+53.,"Native Rust · egui · Glow",13.5,MUTED);
+        text(ui.painter(),b.left()+20.,b.top()+81.,if self.live.is_some(){"Ingen Electron eller WebView. Bruk krever bekreftelse og ny kontroll."}else{"Ingen Electron, WebView, backend, filprofil eller maskinvaretilgang."},12.5,MUTED);
+        text(ui.painter(),b.left()+20.,b.top()+110.,if self.live.is_some(){"Kildekode: MIT. Ekstern OpenRGB må startes manuelt."}else{"Kildekode: MIT. Dette er en interaktiv designprototype."},12.5,QUIET);
+    }
+    fn footer(&mut self,ui:&mut Ui,r:Rect){
+        fill(ui.painter(),r,0,Color32::from_rgb(25,34,43));line(ui.painter(),r.left_top(),r.right_top(),BORDER);
+        line(ui.painter(),pos2(r.left()+10.,r.top()+2.),pos2(r.right()-10.,r.top()+2.),Color32::from_rgb(49,64,79));
+        let x=r.left()+22.;let y=r.top()+8.;
+        let c=self.preview_color();fill(ui.painter(),rect(x,y+1.,29.,29.),7,c);stroke(ui.painter(),rect(x,y+1.,29.,29.),7,Color32::from_white_alpha(70));
+        let p=self.draft.core(self.target);
+        let (label,status,stop_enabled,apply_enabled,apply_label)=if let Some(l)=&self.live{
+            (if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider…"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv · annet mål"}else if l.snapshot.screen_ambience_active{"Skjermlesing aktiv · Stopp avslutter"}else if l.snapshot.active{"Effekt sendes · utkast vises"}else{"Utkast · LIVE"},l.feedback.clone(),l.available()&&!l.closing&&(l.snapshot.active||l.snapshot.busy||l.snapshot.screen_ambience_active),l.can_apply(p),"Bruk")
+        }else{(if self.active&&self.draft.effect==Effect::Ambience{"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,self.draft.effect!=Effect::Ambience||screen_supported(self.target),"Forhåndsvis")};
+        text(ui.painter(),x+41.,y,label,12.5,TEXT);
+        let sr=rect(x+41.,y+17.,r.width()-290.,18.);
+        let clip=ui.painter().with_clip_rect(sr);text(&clip,sr.left(),sr.top(),&status,12.,QUIET);
+        ui.interact(sr,ui.id().with("full-status"),Sense::hover()).on_hover_text(status);
+        let stop=rect(r.right()-218.,r.top()+9.,80.,32.);let apply=rect(r.right()-130.,r.top()+9.,110.,32.);
+        let a=button(ui,stop,"stop","Stopp",Some(Icon::Stop),false,stop_enabled);
+        let b=button(ui,apply,"apply",apply_label,Some(Icon::Play),true,apply_enabled);
+        if a{if let Some(l)=self.live.as_mut(){l.stop();}else{self.active=false;self.status="Visuell demo stoppet".into();}}
+        if b{if let Some(l)=self.live.as_mut(){l.ask_apply(p);}else{self.active=true;self.started=Instant::now();self.status=if self.draft.effect==Effect::Ambience{"Eksempelfarger · ingen skjermlesing".into()}else{"Kun skjermvisning · ingen enhetskommando".into()};}}
+    }
+    fn apply_modal(&mut self,ctx:&Context){
+        let Some(l)=self.live.as_mut()else{return;};let Some(p)=l.pending else{return;};
+        if l.closing||!l.can_apply(p){l.pending=None;return;}
+        let mut ok=false;let mut cancel=false;
+        let modal=Modal::new(Id::new("confirm-live-apply")).show(ctx,|ui|{
+            ui.set_width(360.);ui.heading("Bruke fysisk belysning?");
+            ui.label(format!("Mål: {}",DEVICES[ui_target(p.target)].0));ui.label(format!("Farge #{} · lysstyrke {}% · {}",rustrgb::hex(p.rgb),p.level,if p.effect==4{"Screen Ambience"}else{rustrgb::EFFECT_NAMES.get(p.effect).copied().unwrap_or("Ukjent")}));
+            if p.effect==4{ui.add_space(6.);ui.label(RichText::new("Bruk starter lokal skjermlesing av primærskjermen.").strong());ui.label("Ingen bilder lagres eller sendes. Én farge på valgte USB-enheter, maks 5 Hz.");ui.label("Stopp stanser både skjermlesing og videre sending.");}else if p.effect!=0{ui.label(format!("Hastighet {:.2}×",p.speed as f32/100.));}
+            ui.add_space(9.);
+            ui.label("Bekreft at SignalRGB og alle andre lysprogrammer er lukket. Bare godkjente enheter og PC-lyset kan motta kommandoer.");
+            ui.label("Fargen må verifiseres fysisk. Stopp stanser videre sending, ikke strømmen.");
+            ui.add_space(12.);
+            ui.horizontal(|ui|{cancel=ui.button("Avbryt").clicked();ok=ui.add(Button::new(RichText::new("Bekreft bruk").color(ON_ACCENT)).fill(ACCENT)).clicked();});
+        });
+        if cancel||modal.should_close(){l.pending=None;}else if ok{l.confirm_apply();}
+    }
+
+}
+impl eframe::App for Studio {
+    fn update(&mut self,ctx:&Context,_:&mut eframe::Frame){
+        if let Some(l)=self.live.as_mut(){
+            l.poll();
+            if ctx.input(|i|i.viewport().close_requested())&&!l.close_ready{ctx.send_viewport_cmd(ViewportCommand::CancelClose);l.begin_close();}
+            if l.closing&&l.close_ready{ctx.send_viewport_cmd(ViewportCommand::Close);}
+            if l.snapshot.busy||l.snapshot.active||l.snapshot.screen_ambience_active||l.closing{ctx.request_repaint_after(std::time::Duration::from_millis(100));}
+            else if l.snapshot.attached||l.snapshot.last_scan.is_some(){ctx.request_repaint_after(std::time::Duration::from_secs(1));}
+        }
+        CentralPanel::default().frame(Frame::new().fill(SHELL)).show(ctx,|ui|{
+            let a=ui.max_rect();let top=rect(a.left(),a.top(),a.width(),48.);self.top_nav(ui,top);let nav_w=if a.width()<980.{194.}else{208.};
+            let nav=rect(a.left(),top.bottom(),nav_w,a.bottom()-top.bottom());self.sidebar(ui,nav);
+            let main=rect(nav.right(),top.bottom(),a.right()-nav.right(),a.bottom()-top.bottom());
+            let content=rect(main.left()+30.,main.top()+22.,main.width()-60.,main.height()-44.);
+            let hw=content.width().min(775.);let header=rect(content.center().x-hw/2.,content.top(),hw,77.);
+            self.header(ui,header);
+            let foot=rect(main.left(),main.bottom()-52.,main.width(),52.);
+            let body=rect(content.left(),header.bottom()+7.,content.width(),foot.top()-header.bottom()-22.);
+            match self.tab{Tab::Lighting=>self.lighting(ui,body),Tab::Devices=>self.device_view(ui,body),Tab::Profiles=>self.profile_view(ui,body),Tab::Settings=>self.settings_view(ui,body)}
+            self.footer(ui,foot);self.profile_dropdown(ui,header);
+        });
+        self.preset_modal(ctx);self.apply_modal(ctx);
+        if self.live.is_none()&&self.active&&!self.reduced_motion&&self.draft.effect!=Effect::Solid{ctx.request_repaint_after(std::time::Duration::from_millis(50));}
+        // Explicit QA option captures only this application's own rendered framebuffer.
+        // Default mode has no filesystem writes; no desktop or other window is captured.
+        if let Some(frame)=self.capture_frame {
+            if frame<4 { self.capture_frame=Some(frame+1);ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
+            else if frame==4 {self.capture_frame=Some(5);ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));ctx.request_repaint();}
+            else {
+                let screenshot=ctx.input(|i|i.events.iter().find_map(|e|if let Event::Screenshot{image,..}=e{Some(image.clone())}else{None}));
+                if let Some(im)=screenshot {
+                    use ::image::ImageEncoder;
+                    let pixels:Vec<u8>=im.pixels.iter().flat_map(|p|p.to_array()).collect();
+                    let result=std::fs::OpenOptions::new().write(true).create_new(true).open(self.capture_name).map_err(|e|e.to_string()).and_then(|f|::image::codecs::png::PngEncoder::new(f).write_image(&pixels,im.size[0] as u32,im.size[1] as u32,::image::ExtendedColorType::Rgba8).map_err(|e|e.to_string()));
+                    self.capture_frame=None;if result.is_err(){self.status="Kunne ikke lagre QA-skjermbilde".into();}
+                }
+            }
+        }
+    }
+}
+fn main()->eframe::Result<()>{
+    let args:Vec<String>=std::env::args().collect();let compact=args.iter().any(|a|a=="--compact");let final_capture=args.iter().any(|a|a=="--capture-preview-final");let capture=final_capture||args.iter().any(|a|a=="--capture-preview");let live_requested=args.iter().any(|a|a=="--live")&&!capture;
+    let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"}).with_inner_size(if compact{[900.,680.]}else{[1120.,720.]}).with_min_inner_size([900.,680.]),renderer:eframe::Renderer::Glow,vsync:true,multisampling:0,depth_buffer:0,stencil_buffer:0,..Default::default()};
+    eframe::run_native(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"},opts,Box::new(move |cc|{
+        let mut style=(*cc.egui_ctx.style()).clone();style.visuals=Visuals::dark();style.visuals.panel_fill=SHELL;style.visuals.window_fill=SURFACE;style.visuals.override_text_color=Some(TEXT);style.visuals.extreme_bg_color=SOFT;style.visuals.selection.bg_fill=Color32::from_rgb(63,94,119);
+        style.text_styles.insert(TextStyle::Body,FontId::proportional(14.));
+        cc.egui_ctx.set_style(style);
+        let mut fonts=FontDefinitions::default();
+        fonts.font_data.insert("StudioRegular".into(),FontData::from_static(include_bytes!("../assets/Studio-Regular.ttf")).into());
+        fonts.font_data.insert("StudioSemibold".into(),FontData::from_static(include_bytes!("../assets/Studio-Semibold.ttf")).into());
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0,"StudioRegular".into());
+        fonts.families.insert(FontFamily::Name("StudioSemibold".into()),vec!["StudioSemibold".into(),"StudioRegular".into()]);
+        cc.egui_ctx.set_fonts(fonts);
+        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.live=Some(Live::new());}if capture{studio.capture_frame=Some(0);studio.capture_name=if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
+    }))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn hex_and_hsv_roundtrip(){let c=Color32::from_rgb(126,189,239);assert_eq!(parse_hex("7EBDEF"),Some(c));assert_eq!(parse_hex("#7ebdef"),Some(c));assert_eq!(hex(c),"7EBDEF");assert!(parse_hex("xx1122").is_none());let (h,s,v)=rgb_hsv(c);let b=hsv(h,s,v);assert!((i16::from(c.r())-i16::from(b.r())).abs()<=1);}
+    #[test]fn marker_matches_display_rgb(){let color=Color32::from_rgb(148,216,247);let (h,s,v)=rgb_hsv(color);assert!((h-0.5522).abs()<0.003);assert!((s-0.4008).abs()<0.002);assert!((v-0.9686).abs()<0.002);assert_eq!(hsv(h,s,v),color);let r=rect(261.,220.,350.,165.);let p=sv_point(r,s,v);assert!((p.x-401.3).abs()<1.);assert!((p.y-225.2).abs()<1.);let (s2,v2)=point_sv(r,p);assert_eq!(hsv(h,s2,v2),color);for (color,_) in PALETTE {let(h,s,v)=rgb_hsv(color);assert_eq!(hsv(h,s,v),color);}}
+    #[test]fn screen_preset_is_pure_draft_and_usb_only(){
+        let mut s=Studio::default();assert!(s.live.is_none());s.choose_target(1);assert!(s.select_screen_ambience());assert!(s.draft.effect==Effect::Ambience);assert!(!s.active);
+        let p=s.draft.core(s.target);assert_eq!(p.effect,4);assert_eq!(p.target,0);assert_eq!(p.speed,100);assert_eq!(p.level,40);
+        assert_ne!(synthetic_screen(0.),synthetic_screen(3.));assert_eq!(synthetic_screen(0.),synthetic_screen(0.));
+        s.choose_target(3);assert!(s.draft.effect==Effect::Ambience);assert!(!screen_supported(s.target));assert!(!s.select_screen_ambience());assert!(!s.active);
+        s.choose_target(0);assert!(s.draft.effect==Effect::Ambience);assert!(!s.select_screen_ambience());assert!(s.live.is_none());
+        s.choose_target(2);assert!(s.select_screen_ambience());assert_eq!(s.draft.core(s.target).target,1);assert!(!s.active);s.choose_target(4);assert!(s.select_screen_ambience());assert_eq!(s.draft.core(s.target).target,4);assert!(s.live.is_none());
+    }
+    #[test]fn preview_guard(){let mut a=Studio::default();a.choose_target(1);a.draft.effect=Effect::Rainbow;a.choose_target(3);assert!(a.draft.effect==Effect::Solid);a.choose_target(0);assert!(a.draft.effect==Effect::Solid);assert!(!a.active);}
+    #[test]fn real_pointer_changes_hsv_and_slider(){
+        let ctx=Context::default();let mut sat=0.1;let mut val=0.9;let mut level=0.2;
+        let screen=rect(0.,0.,400.,250.);
+        let mut frame=|events:Vec<Event>| {let raw=RawInput{screen_rect:Some(screen),events,..RawInput::default()};let _=ctx.run(raw,|ctx|{CentralPanel::default().show(ctx,|ui|{saturation(ui,rect(20.,20.,200.,100.),0.5,&mut sat,&mut val);slider(ui,rect(20.,155.,200.,24.),"Test",&mut level,ACCENT);});});};
+        frame(vec![]);let at=pos2(170.,95.);frame(vec![Event::PointerMoved(at),Event::PointerButton{pos:at,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);
+        frame(vec![Event::PointerButton{pos:at,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]);
+        let at=pos2(180.,167.);frame(vec![Event::PointerMoved(at),Event::PointerButton{pos:at,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);
+        frame(vec![Event::PointerButton{pos:at,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]);
+        assert!((sat-0.75).abs()<0.01,"sat {sat}");assert!((val-0.25).abs()<0.01,"val {val}");assert!((level-0.8).abs()<0.01,"level {level}");
+    }
+    #[test]fn preview_routes_only_drafts(){
+        let mut s=Studio::default();assert!(s.live.is_none());assert_eq!(core_target(0),3);assert_eq!(core_target(1),0);assert_eq!(core_target(2),1);assert_eq!(core_target(3),2);assert_eq!(core_target(4),4);
+        for i in 0..rustrgb::BUILTIN.len(){let p=rustrgb::builtin_profile(i,0).unwrap();let d=Draft::from_core(p);assert_eq!(d.core(1).rgb,p.rgb);assert_eq!(d.core(1).effect,p.effect);}
+        assert_eq!(rustrgb::BUILTIN.len(),21);assert!(rustrgb::builtin_profile(19,2).is_err());
+        s.choose_target(3);assert!(!s.supports_animation());assert!(s.draft.effect==Effect::Solid);
+        s.profiles.push(Profile{name:"Mock profile".into(),draft:Draft::new(0.2,0.3,0.4),target:Some(2)});s.load_profile(4);assert_eq!(s.target,2);assert!(s.live.is_none());
+    }
+    #[test]fn actual_nav_and_mock_profile_clicks(){
+        let ctx=Context::default();let mut studio=Studio::default();
+        let screen=rect(0.,0.,1120.,720.);
+        let run=|studio:&mut Studio,events:Vec<Event>,profile:bool|{let _=ctx.run(RawInput{screen_rect:Some(screen),events,..RawInput::default()},|ctx|{CentralPanel::default().show(ctx,|ui|{if profile{studio.profile_view(ui,rect(230.,100.,710.,480.));}else{studio.top_nav(ui,rect(0.,0.,1120.,48.));}});});};
+        let click=|studio:&mut Studio,p:Pos2,profile:bool|{
+            run(studio,vec![Event::PointerMoved(p),Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}],profile);
+            run(studio,vec![Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}],profile);
+        };
+        run(&mut studio,vec![],false);click(&mut studio,pos2(350.,24.),false);assert!(studio.tab==Tab::Devices);
+        click(&mut studio,pos2(460.,24.),false);assert!(studio.tab==Tab::Profiles);
+        click(&mut studio,pos2(570.,24.),false);assert!(studio.tab==Tab::Settings);
+        click(&mut studio,pos2(238.,24.),false);assert!(studio.tab==Tab::Lighting);
+        studio.profile_name="Mock saved".into();run(&mut studio,vec![],true);
+        click(&mut studio,pos2(890.,551.),true);assert_eq!(studio.profiles.last().unwrap().name,"Mock saved");assert!(studio.live.is_none());
+    }
+    #[test]fn draft_profile(){let mut a=Studio::default();a.load_profile(2);assert_eq!(a.profile,2);assert_eq!(a.hex,hex(a.draft.color()));assert!(!a.active);}
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

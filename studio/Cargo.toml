@@ -1,0 +1,25 @@
+[package]
+name = "rustrgb-studio-ambience"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+
+rustrgb = { path = "../core" }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Controls_Dialogs"] }
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+
+
+
+

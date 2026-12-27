@@ -1,0 +1,10 @@
+# RustRGB Studio preview
+The default frontend is a pure preview with synthetic devices/colors and in-memory draft profiles. There is no real Controller, capture or hardware connection in preview; UI mock tests do not establish hardware compatibility.
+
+Experimental --live mode is separate. Close other RGB controllers first; start verified official portable OpenRGB in local-only mode. Choose the executable manually, Connect, then Scan. Real status is the last observed scan, not continuous telemetry. Apply requests require explicit confirmation; hardware writes revalidate, and errors may mean partial sends. Stop cancels future commands and can leave the last color. Disconnect never terminates external OpenRGB. No managed launch, driver install, auto-apply or automatic capture.
+
+Screen Ambience is the Screen preset, default 40% intensity; fixed smoothing, at most 5 Hz. Both USB means MSI + HyperX, not all three. Explicit Apply confirmation enables primary-display local color capture only for selected USB targets. Pixels are transient, not stored or transmitted as images; the computed uniform RGB is sent solely to the local SDK. No raw-screen preview. Govee and All three are static-only. Detected unsupported/unavailable/locked capture stops (brief transitions between session/display checks could be missed); an in-flight read may complete but canceled output is discarded. Closing waits for operations/capture to stop. Last sent color is not hardware acknowledgement. No game/window/secondary-monitor targeting or per-key/zone effects.
+
+Profile edits are drafts and never automatically applied. Private profiles are local-only after explicit save/load in live mode; keep them out of Git. Device authorization is local-only; do not fabricate household device identities.
+
+Build and test from the root README; core is a relative sibling dependency. Source preview pending user-present native capture and physical acceptance, not a proven production upgrade.

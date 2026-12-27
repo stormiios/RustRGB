@@ -1,0 +1,19 @@
+[package]
+name = "rustrgb"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+windows-sys = {version="0.52",features=["Win32_Graphics_Dwm","Win32_UI_Input_KeyboardAndMouse","Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_UI_Controls_Dialogs","Win32_Graphics_Gdi","Win32_System_Threading","Win32_System_StationsAndDesktops","Win32_System_RemoteDesktop","Win32_System_Diagnostics_ToolHelp","Win32_Devices_DeviceAndDriverInstallation","Win32_System_LibraryLoader","Win32_Security","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock"]}
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = true
+panic = "abort"
+
+
+
