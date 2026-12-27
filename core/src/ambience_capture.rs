@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{
+        BOOL, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
+    },
     Graphics::Gdi::*,
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -36,22 +38,72 @@ pub(crate) const WIDTH: usize = 64;
 pub(crate) const HEIGHT: usize = 36;
 pub(crate) const PIXELS: usize = WIDTH * HEIGHT;
 const BYTES: usize = PIXELS * 4;
-// Hard cap; runtime may request a slower 15–30 fps cadence. Round up so
+// Hard cap; runtime may request a slower 15Ã¢â‚¬â€œ30 fps cadence. Round up so
 // no consecutive capture starts can exceed 30 frames per second.
 const MAX_FPS: u64 = 30;
+const MAX_BLACK_WAIT: Duration = Duration::from_secs(2);
 const INTERVAL: Duration = Duration::from_nanos(1_000_000_000u64.div_ceil(MAX_FPS));
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum CaptureError {
     NotActivated,
     Cancelled,
     SessionUnavailable,
     DesktopUnavailable,
     DisplayChanged,
-    SessionOrDisplayEvent,
+    SessionOrDisplayEvent(WatchEvent),
+    NativeFailure { stage: &'static str, code: u32 },
+    DisplayGeometryMismatch { monitor: (i32, i32), dc: (i32, i32) },
     CaptureUnavailable,
     BlackFrame,
+    WaitingBlack,
     Stopped,
+}
+
+// Static stage names and numeric Win32 errors only. No monitor/device names,
+// window titles, screen data or unrelated OS metadata are exposed.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum WatchEvent {
+    Session,
+    Display,
+    Power,
+    Shutdown,
+    WindowClosed,
+    QueueFlood,
+}
+
+impl std::fmt::Debug for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotActivated => f.write_str("explicit Apply required"),
+            Self::Cancelled => f.write_str("cancelled; Apply again only when ready"),
+            Self::SessionUnavailable => f.write_str("active local Windows console session required (not remote/disconnected)"),
+            Self::DesktopUnavailable => f.write_str("normal unlocked Windows desktop required"),
+            Self::DisplayChanged => f.write_str("primary display unavailable or changed; Apply again after display/game mode is stable"),
+            Self::SessionOrDisplayEvent(event) => write!(f,"Windows {event:?} change; capture stopped for privacy. Apply again only after the normal desktop/display is stable"),
+            Self::NativeFailure{stage,code} => {
+                write!(f,"{stage} failed (Win32 code {code}; zero means no extended error reported)")?;
+                if matches!(*stage,"CreateDCW"|"StretchBlt"|"GdiFlush") {
+                    f.write_str(". If an ordinary game is in exclusive fullscreen, try borderless/windowed on the primary display, then explicitly Apply again")?;
+                } else if matches!(*stage,"OpenInputDesktop"|"GetUserObjectInformationW"|"WTSRegisterSessionNotification"|"WTSQuerySessionInformationW") {
+                    f.write_str(". Capture needs the active local unlocked desktop and working session notifications; do not bypass this guard")?;
+                }
+                Ok(())
+            }
+            Self::DisplayGeometryMismatch{monitor,dc} => write!(f,"unsupported primary display geometry: monitor {:?}, display DC {:?} (must match and be within supported bounds). Apply again after mode is stable; no pixels taken",monitor,dc),
+            Self::CaptureUnavailable => f.write_str("capture resource unavailable; no pixels sent"),
+            Self::BlackFrame => f.write_str("GDI returned all-black frames for up to two seconds. This may be a genuinely black screen or unavailable/protected/fullscreen content; no black pixels sent. For ordinary games try borderless/windowed on the primary display, then explicitly Apply again"),
+            Self::WaitingBlack => f.write_str("waiting briefly for a non-black screen frame; no new color sent"),
+            Self::Stopped => f.write_str("capture stopped; explicit Apply required"),
+        }
+    }
+}
+
+fn last_error(stage: &'static str) -> CaptureError {
+    CaptureError::NativeFailure {
+        stage,
+        code: unsafe { GetLastError() },
+    }
 }
 
 // Not serializable, Clone or Debug. Consume immediately on the same worker;
@@ -108,16 +160,20 @@ fn require_activation(explicit: bool, cancelled: &impl Fn() -> bool) -> Result<(
 fn local_console() -> Result<u32, CaptureError> {
     let mut process_session = u32::MAX;
     let active = unsafe { WTSGetActiveConsoleSessionId() };
-    if active == u32::MAX
-        || active == 0
-        || unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut process_session) } == 0
-        || active != process_session
-    {
+    if active == u32::MAX || active == 0 {
+        return Err(CaptureError::SessionUnavailable);
+    }
+    unsafe { SetLastError(0) };
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut process_session) } == 0 {
+        return Err(last_error("ProcessIdToSessionId"));
+    }
+    if active != process_session {
         return Err(CaptureError::SessionUnavailable);
     }
     // Query only the connection-state enum; do not query names or profile data.
     let mut raw = ptr::null_mut();
     let mut bytes = 0u32;
+    unsafe { SetLastError(0) };
     let ok = unsafe {
         WTSQuerySessionInformationW(
             WTS_CURRENT_SERVER_HANDLE,
@@ -127,6 +183,7 @@ fn local_console() -> Result<u32, CaptureError> {
             &mut bytes,
         )
     };
+    let failure = (ok == 0).then(|| last_error("WTSQuerySessionInformationW"));
     let connected = ok != 0
         && !raw.is_null()
         && bytes as usize == size_of::<i32>()
@@ -134,48 +191,61 @@ fn local_console() -> Result<u32, CaptureError> {
     if !raw.is_null() {
         unsafe { WTSFreeMemory(raw.cast()) };
     }
+    if let Some(e) = failure {
+        return Err(e);
+    }
     if !connected {
         return Err(CaptureError::SessionUnavailable);
     }
     Ok(active)
 }
 
-fn named_default(desktop: isize) -> bool {
+fn named_default(desktop: isize) -> Result<(), CaptureError> {
+    if desktop == 0 {
+        return Err(CaptureError::DesktopUnavailable);
+    }
     let mut name = [0u16; 64];
     let mut needed = 0u32;
-    if desktop == 0
-        || unsafe {
-            GetUserObjectInformationW(
-                desktop,
-                UOI_NAME,
-                name.as_mut_ptr().cast(),
-                size_of::<[u16; 64]>() as u32,
-                &mut needed,
-            )
-        } == 0
-        || needed as usize > size_of::<[u16; 64]>()
+    unsafe { SetLastError(0) };
+    if unsafe {
+        GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of::<[u16; 64]>() as u32,
+            &mut needed,
+        )
+    } == 0
     {
-        return false;
+        return Err(last_error("GetUserObjectInformationW"));
+    }
+    if needed as usize > size_of::<[u16; 64]>() {
+        return Err(CaptureError::DesktopUnavailable);
     }
     let Some(end) = name.iter().position(|&x| x == 0) else {
-        return false;
+        return Err(CaptureError::DesktopUnavailable);
     };
-    name[..end].iter().copied().eq("Default".encode_utf16())
+    if !name[..end].iter().copied().eq("Default".encode_utf16()) {
+        return Err(CaptureError::DesktopUnavailable);
+    }
+    Ok(())
 }
 
 fn default_desktop() -> Result<(), CaptureError> {
     // Read-only desktop identity; never switch desktops, request input or elevation.
+    unsafe { SetLastError(0) };
     let input = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if input == 0 {
-        return Err(CaptureError::DesktopUnavailable);
+        return Err(last_error("OpenInputDesktop"));
     }
-    let ok =
-        named_default(input) && named_default(unsafe { GetThreadDesktop(GetCurrentThreadId()) });
+    let result = named_default(input)
+        .and_then(|_| named_default(unsafe { GetThreadDesktop(GetCurrentThreadId()) }));
+    unsafe { SetLastError(0) };
     let closed = unsafe { CloseDesktop(input) };
-    if !ok || closed == 0 {
-        return Err(CaptureError::DesktopUnavailable);
+    if closed == 0 {
+        return Err(last_error("CloseDesktop"));
     }
-    Ok(())
+    result
 }
 
 // A hidden top-level window on the capture worker (not a visible UI and not
@@ -184,25 +254,35 @@ fn default_desktop() -> Result<(), CaptureError> {
 // lock+unlock between frames, until the entire capture is explicitly restarted.
 const WATCH_CLASS: windows_sys::core::PCWSTR =
     windows_sys::core::w!("RustRGB_Ambience_SessionWatch");
+fn watch_event(msg: u32) -> Option<WatchEvent> {
+    match msg {
+        WM_WTSSESSION_CHANGE => Some(WatchEvent::Session),
+        WM_DISPLAYCHANGE => Some(WatchEvent::Display),
+        WM_POWERBROADCAST => Some(WatchEvent::Power),
+        WM_QUERYENDSESSION | WM_ENDSESSION | WM_QUIT => Some(WatchEvent::Shutdown),
+        WM_CLOSE => Some(WatchEvent::WindowClosed),
+        _ => None,
+    }
+}
 fn invalidating_message(msg: u32) -> bool {
-    matches!(
-        msg,
-        WM_WTSSESSION_CHANGE
-            | WM_DISPLAYCHANGE
-            | WM_POWERBROADCAST
-            | WM_CLOSE
-            | WM_QUERYENDSESSION
-            | WM_ENDSESSION
-            | WM_QUIT
-    )
+    watch_event(msg).is_some()
+}
+fn latch(cell: &Cell<Option<WatchEvent>>, reason: WatchEvent) {
+    // Retain first invalidation reason until explicitly restarted.
+    if cell.get().is_none() {
+        cell.set(Some(reason));
+    }
 }
 unsafe extern "system" fn watch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if invalidating_message(msg) {
+    if let Some(reason) = watch_event(msg) {
         let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
         if data != 0 {
             // The capture thread owns the boxed Cell; no pointer from an
             // external window message is read or dereferenced.
-            unsafe { &*(data as *const Cell<bool>) }.set(true);
+            latch(
+                unsafe { &*(data as *const Cell<Option<WatchEvent>>) },
+                reason,
+            );
         }
         return if matches!(msg, WM_POWERBROADCAST | WM_QUERYENDSESSION) {
             1
@@ -217,32 +297,35 @@ struct SessionWatch {
     instance: HINSTANCE,
     registered: bool,
     subscribed: bool,
-    invalidated: Box<Cell<bool>>,
+    invalidated: Box<Cell<Option<WatchEvent>>>,
     _thread: PhantomData<Rc<()>>,
 }
 impl SessionWatch {
     fn start() -> Result<Self, CaptureError> {
+        unsafe { SetLastError(0) };
         let mut w = Self {
             hwnd: 0,
             instance: unsafe { GetModuleHandleW(ptr::null()) },
             registered: false,
             subscribed: false,
-            invalidated: Box::new(Cell::new(false)),
+            invalidated: Box::new(Cell::new(None)),
             _thread: PhantomData,
         };
         if w.instance == 0 {
-            return Err(CaptureError::CaptureUnavailable);
+            return Err(last_error("GetModuleHandleW"));
         }
         unsafe {
             let mut class: WNDCLASSW = zeroed();
             class.lpfnWndProc = Some(watch_proc);
             class.hInstance = w.instance;
             class.lpszClassName = WATCH_CLASS;
+            SetLastError(0);
             if RegisterClassW(&class) == 0 {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("RegisterClassW"));
             }
             w.registered = true;
             // No WS_VISIBLE, no ShowWindow, no focus/foreground request.
+            SetLastError(0);
             w.hwnd = CreateWindowExW(
                 0,
                 WATCH_CLASS,
@@ -258,14 +341,17 @@ impl SessionWatch {
                 ptr::null(),
             );
             if w.hwnd == 0 {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("CreateWindowExW"));
             }
-            let data = (&*w.invalidated as *const Cell<bool>) as isize;
+            let data = (&*w.invalidated as *const Cell<Option<WatchEvent>>) as isize;
+            SetLastError(0);
             SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, data);
-            if GetWindowLongPtrW(w.hwnd, GWLP_USERDATA) != data
-                || WTSRegisterSessionNotification(w.hwnd, NOTIFY_FOR_THIS_SESSION) == 0
-            {
-                return Err(CaptureError::SessionUnavailable);
+            if GetWindowLongPtrW(w.hwnd, GWLP_USERDATA) != data {
+                return Err(last_error("session watcher userdata"));
+            }
+            SetLastError(0);
+            if WTSRegisterSessionNotification(w.hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                return Err(last_error("WTSRegisterSessionNotification"));
             }
             w.subscribed = true;
         }
@@ -276,28 +362,31 @@ impl SessionWatch {
         // delivers synchronous sent messages; never dispatch unrelated UI.
         // Stop under a flood rather than livelock or miss a privacy event.
         for _ in 0..32 {
-            if self.invalidated.get() {
-                return Err(CaptureError::SessionOrDisplayEvent);
+            if let Some(reason) = self.invalidated.get() {
+                return Err(CaptureError::SessionOrDisplayEvent(reason));
             }
             let mut msg: MSG = unsafe { zeroed() };
             if unsafe { PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) } == 0 {
-                return if self.invalidated.get() {
-                    Err(CaptureError::SessionOrDisplayEvent)
-                } else {
-                    Ok(())
+                return match self.invalidated.get() {
+                    Some(reason) => Err(CaptureError::SessionOrDisplayEvent(reason)),
+                    None => Ok(()),
                 };
             }
-            if invalidating_message(msg.message) {
-                self.invalidated.set(true);
-                return Err(CaptureError::SessionOrDisplayEvent);
+            if let Some(reason) = watch_event(msg.message) {
+                latch(&self.invalidated, reason);
+                return Err(CaptureError::SessionOrDisplayEvent(
+                    self.invalidated.get().unwrap_or(reason),
+                ));
             }
             // Pop irrelevant messages; no dispatch except our own window.
             if msg.hwnd == self.hwnd {
                 unsafe { DispatchMessageW(&msg) };
             }
         }
-        self.invalidated.set(true);
-        Err(CaptureError::SessionOrDisplayEvent)
+        latch(&self.invalidated, WatchEvent::QueueFlood);
+        Err(CaptureError::SessionOrDisplayEvent(
+            self.invalidated.get().unwrap_or(WatchEvent::QueueFlood),
+        ))
     }
 }
 impl Drop for SessionWatch {
@@ -360,9 +449,14 @@ fn primary() -> Result<Display, CaptureError> {
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     let mut info: MONITORINFOEXW = unsafe { zeroed() };
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if monitor == 0
-        || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0
-        || info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY == 0
+    if monitor == 0 {
+        return Err(CaptureError::DisplayChanged);
+    }
+    unsafe { SetLastError(0) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+        return Err(last_error("GetMonitorInfoW"));
+    }
+    if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY == 0
         || info.szDevice[0] == 0
         || !info.szDevice.contains(&0)
     {
@@ -406,6 +500,7 @@ impl Resources {
         // Exact monitor device name, never a virtual-desktop DISPLAY/null DC.
         let driver = [68u16, 73, 83, 80, 76, 65, 89, 0]; // DISPLAY
         unsafe {
+            SetLastError(0);
             r.source = CreateDCW(
                 driver.as_ptr(),
                 display.name.as_ptr(),
@@ -413,7 +508,7 @@ impl Resources {
                 ptr::null(),
             );
             if r.source == 0 {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("CreateDCW"));
             }
             r.width = GetDeviceCaps(r.source, HORZRES as i32);
             r.height = GetDeviceCaps(r.source, VERTRES as i32);
@@ -423,11 +518,15 @@ impl Resources {
                 || r.width > 16384
                 || r.height > 16384
             {
-                return Err(CaptureError::DisplayChanged);
+                return Err(CaptureError::DisplayGeometryMismatch {
+                    monitor: (display.bounds[2], display.bounds[3]),
+                    dc: (r.width, r.height),
+                });
             }
+            SetLastError(0);
             r.target = CreateCompatibleDC(r.source);
             if r.target == 0 {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("CreateCompatibleDC"));
             }
             let mut info: BITMAPINFO = zeroed();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -437,20 +536,25 @@ impl Resources {
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
             let mut raw: *mut c_void = ptr::null_mut();
+            SetLastError(0);
             r.dib = CreateDIBSection(r.target, &info, DIB_RGB_COLORS, &mut raw, 0, 0);
             if r.dib == 0 || raw.is_null() {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("CreateDIBSection"));
             }
             r.bits = raw.cast();
+            SetLastError(0);
             let previous = SelectObject(r.target, r.dib);
             if previous == 0 || previous == -1 {
-                return Err(CaptureError::CaptureUnavailable);
+                return Err(last_error("SelectObject"));
             }
             r.previous = previous;
-            if SetStretchBltMode(r.target, HALFTONE) == 0
-                || SetBrushOrgEx(r.target, 0, 0, ptr::null_mut()) == 0
-            {
-                return Err(CaptureError::CaptureUnavailable);
+            SetLastError(0);
+            if SetStretchBltMode(r.target, HALFTONE) == 0 {
+                return Err(last_error("SetStretchBltMode"));
+            }
+            SetLastError(0);
+            if SetBrushOrgEx(r.target, 0, 0, ptr::null_mut()) == 0 {
+                return Err(last_error("SetBrushOrgEx"));
             }
             r.clear();
         }
@@ -468,6 +572,7 @@ impl Resources {
     fn capture(&mut self) -> Result<Frame, CaptureError> {
         unsafe {
             // No CAPTUREBLT, no DRM bypass, no full-resolution intermediate bitmap.
+            SetLastError(0);
             let copied: BOOL = StretchBlt(
                 self.target,
                 0,
@@ -481,9 +586,14 @@ impl Resources {
                 self.height,
                 SRCCOPY,
             );
+            // GetLastError immediately, before the next API can overwrite it.
+            let copy_error = (copied == 0).then(|| last_error("StretchBlt"));
+            SetLastError(0);
             let flushed = GdiFlush();
-            let result = if copied == 0 || flushed == 0 {
-                Err(CaptureError::CaptureUnavailable)
+            let result = if let Some(e) = copy_error {
+                Err(e)
+            } else if flushed == 0 {
+                Err(last_error("GdiFlush"))
             } else {
                 decode(&*self.bits)
             };
@@ -515,12 +625,24 @@ impl Drop for Resources {
     }
 }
 
+// A genuinely black loading screen and protected/unavailable capture may
+// look identical. Wait briefly without returning ANY frame or sending color.
+// A display/session latch, cancellation or other native error remains fatal.
+fn black_wait(since: &mut Option<Instant>, now: Instant) -> Result<(), CaptureError> {
+    let first = *since.get_or_insert(now);
+    if now.saturating_duration_since(first) >= MAX_BLACK_WAIT {
+        return Err(CaptureError::BlackFrame);
+    }
+    Ok(())
+}
+
 pub(crate) struct PrimaryCapture {
     resources: Option<Resources>,
     watch: Option<SessionWatch>,
     display: Display,
     session: u32,
     next: Instant,
+    black_since: Option<Instant>,
 }
 
 impl PrimaryCapture {
@@ -531,9 +653,9 @@ impl PrimaryCapture {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, CaptureError> {
         require_activation(explicit_user_activation, cancelled)?;
-        let watch = SessionWatch::start()?;
         let session = local_console()?;
         default_desktop()?;
+        let watch = SessionWatch::start()?;
         let display = primary()?;
         let resources = Resources::new(&display)?;
         let result = Self {
@@ -542,6 +664,7 @@ impl PrimaryCapture {
             display,
             session,
             next: Instant::now(),
+            black_since: None,
         };
         result.check(cancelled)?;
         Ok(result)
@@ -599,11 +722,29 @@ impl PrimaryCapture {
             .resources
             .as_mut()
             .ok_or(CaptureError::Stopped)?
-            .capture()?;
+            .capture();
         self.next = started + INTERVAL;
-        // Drop/zero temporary frame if display, session, or cancellation changed.
+        // Recheck even an all-black result; never wait/resume after a session,
+        // display or cancellation event. Drop/zero temporary pixels on error.
         self.check(cancelled)?;
-        Ok(Some(frame))
+        let now = Instant::now();
+        if self
+            .black_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= MAX_BLACK_WAIT)
+        {
+            return Err(CaptureError::BlackFrame);
+        }
+        match frame {
+            Ok(frame) => {
+                self.black_since = None;
+                Ok(Some(frame))
+            }
+            Err(CaptureError::BlackFrame) => {
+                black_wait(&mut self.black_since, now)?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Repeat immediately before each asynchronous-ready output commit;
@@ -618,13 +759,27 @@ impl PrimaryCapture {
         let result = self.check(cancelled);
         if result.is_err() {
             self.stop();
+            return result;
         }
-        result
+        if self.black_since.is_some() {
+            // No old frame/write while waiting. Expired wait is fatal.
+            if let Err(e) = black_wait(&mut self.black_since, Instant::now()) {
+                self.stop();
+                return Err(e);
+            }
+            return Err(CaptureError::WaitingBlack);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn waiting_black(&self) -> bool {
+        self.black_since.is_some()
     }
 
     pub(crate) fn stop(&mut self) {
         self.resources.take();
         self.watch.take();
+        self.black_since = None;
     }
 }
 
@@ -694,5 +849,56 @@ mod tests {
             assert!(invalidating_message(msg));
         }
         assert!(!invalidating_message(0));
+    }
+
+    #[test]
+    fn first_event_reason_is_latched_until_explicit_restart() {
+        let state = Cell::new(None);
+        latch(&state, watch_event(WM_DISPLAYCHANGE).unwrap());
+        latch(&state, watch_event(WM_WTSSESSION_CHANGE).unwrap());
+        assert_eq!(state.get(), Some(WatchEvent::Display));
+        assert!(
+            format!(
+                "{:?}",
+                CaptureError::SessionOrDisplayEvent(WatchEvent::Display)
+            )
+            .contains("Apply again")
+        );
+    }
+
+    #[test]
+    fn native_and_black_errors_have_actionable_no_bypass_diagnostics() {
+        let e = CaptureError::NativeFailure {
+            stage: "StretchBlt",
+            code: 5,
+        };
+        let m = format!("{e:?}");
+        assert!(m.contains("Win32 code 5") && m.contains("borderless/windowed"));
+        let m = format!("{:?}", CaptureError::BlackFrame);
+        assert!(
+            m.contains("genuinely black")
+                && m.contains("protected")
+                && m.contains("explicitly Apply")
+        );
+        let e = CaptureError::DisplayGeometryMismatch {
+            monitor: (1920, 1080),
+            dc: (1536, 864),
+        };
+        assert!(format!("{e:?}").contains("no pixels taken"));
+    }
+
+    #[test]
+    fn black_wait_is_bounded_no_extension_or_old_frame() {
+        let now = Instant::now();
+        let mut state = None;
+        assert!(black_wait(&mut state, now).is_ok());
+        assert_eq!(state, Some(now));
+        assert!(black_wait(&mut state, now + Duration::from_millis(1999)).is_ok());
+        assert_eq!(state, Some(now));
+        assert_eq!(
+            black_wait(&mut state, now + MAX_BLACK_WAIT),
+            Err(CaptureError::BlackFrame)
+        );
+        assert!(format!("{:?}", CaptureError::WaitingBlack).contains("no new color sent"));
     }
 }

@@ -10,34 +10,54 @@ pub struct Live {
     pub pending_spatial: Option<SpatialPlan>,
     pub closing: bool,
     pub close_ready: bool,
+    pub already_running: bool,
 }
 impl Live {
     pub fn new() -> Self {
-        match Controller::new() {
+        Self::from_result(Controller::new())
+    }
+    fn from_result(result: std::io::Result<Controller>) -> Self {
+        match result {
             Ok(c) => {
                 let snapshot = c.snapshot();
                 Self {
                     controller: Some(c),
                     snapshot,
                     path: String::new(),
-                    feedback: "Ingen enheter søkt. Koble til en eksisterende OpenRGB i Enheter."
+                    feedback: "Ingen enheter sokt. Velg Koble til og sok for eksisterende OpenRGB."
                         .into(),
                     pending: None,
                     pending_spatial: None,
                     closing: false,
                     close_ready: false,
+                    already_running: false,
                 }
             }
             Err(e) => Self {
                 controller: None,
                 snapshot: Snapshot::default(),
                 path: String::new(),
-                feedback: format!("LIVE låst: {e}"),
+                feedback: e.to_string(),
                 pending: None,
                 pending_spatial: None,
                 closing: false,
                 close_ready: false,
+                already_running: e.kind() == std::io::ErrorKind::AlreadyExists,
             },
+        }
+    }
+    /// Inert onboarding demo only; no Controller, singleton, discovery, media, or hardware.
+    pub fn mock_for_preview() -> Self {
+        Self {
+            controller: None,
+            snapshot: Snapshot::default(),
+            path: String::new(),
+            feedback: "Kun demo - ingen enheter eller LIVE tilgang.".into(),
+            pending: None,
+            pending_spatial: None,
+            closing: false,
+            close_ready: false,
+            already_running: false,
         }
     }
     pub fn available(&self) -> bool {
@@ -103,6 +123,26 @@ impl Live {
         }
         self.submit(Command::Connect(path));
     }
+    pub fn connect_and_scan(&mut self) {
+        self.pending = None;
+        self.pending_spatial = None;
+        if self.snapshot.attached {
+            self.submit(Command::Scan);
+            return;
+        }
+        let path = self.path.trim();
+        let selected = if path.is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                self.feedback="Velg full sti til OpenRGB.exe, eller la feltet staa tomt for automatisk lokal tilkobling.".into();
+                return;
+            }
+            Some(path)
+        };
+        self.submit(Command::ConnectAndScan(selected));
+    }
     pub fn stop(&mut self) {
         self.pending = None;
         self.pending_spatial = None;
@@ -131,16 +171,33 @@ impl Live {
             self.close_ready = true;
         }
     }
+    /// User-facing reasons are derived from actual verified status, never a synthetic preview.
+    pub fn apply_block_reason(&self, p: Profile, plan: Option<&SpatialPlan>) -> Option<String> {
+        if !self.available() {
+            return Some(if self.already_running {
+                "RustRGB kjorer allerede. Bruk det eksisterende vinduet.".into()
+            } else {
+                "LIVE er ikke tilgjengelig.".into()
+            });
+        }
+        if self.closing {
+            return Some("RustRGB avslutter.".into());
+        }
+        if let Some(reason) = self.snapshot.apply_block_reason(p) {
+            return Some(reason);
+        }
+        if p.effect == ALBUM_AMBIENCE && plan.is_none() {
+            return Some("Album Ambience krever bekreftet kalibrert USB-kart.".into());
+        }
+        if let Some(plan) = plan {
+            if let Err(e) = plan.validate(p, &self.snapshot.spatial_geometry) {
+                return Some(e.to_string());
+            }
+        }
+        None
+    }
     fn can_apply_base(&self, p: Profile) -> bool {
-        let (color, brightness, effects) = self.snapshot.target_capabilities(p.target);
-        let requires_usb = matches!(p.target, 0 | 1 | 3 | 4);
-        self.idle()
-            && p.validate().is_ok()
-            && color
-            && brightness
-            && (p.effect == 0 || effects)
-            && (!requires_usb || self.snapshot.attached)
-            && (!matches!(p.effect, 4 | ALBUM_AMBIENCE) || matches!(p.target, 0 | 1 | 4))
+        self.idle() && self.snapshot.apply_block_reason(p).is_none()
     }
     pub fn can_apply(&self, p: Profile) -> bool {
         p.effect != ALBUM_AMBIENCE && self.can_apply_base(p)
@@ -163,6 +220,7 @@ impl Live {
     }
     pub fn ask_apply(&mut self, p: Profile) {
         // Copy exact draft to confirmation. No I/O on opening modal.
+        self.pending = None;
         self.pending_spatial = None;
         if self.can_apply(p) {
             self.pending = Some(p)
@@ -268,6 +326,7 @@ mod tests {
             pending_spatial: None,
             closing: false,
             close_ready: false,
+            already_running: false,
         };
         let p = Profile::default();
         assert!(!l.can_apply(p));
@@ -283,4 +342,19 @@ mod tests {
         l.poll();
         assert!(l.close_ready);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn startup_duplicate_and_demo_are_inert() {
+    let duplicate = Live::from_result(Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "already running",
+    )));
+    assert!(duplicate.already_running && !duplicate.available());
+    let other = Live::from_result(Err(std::io::Error::other("failure")));
+    assert!(!other.already_running && !other.available());
+    let mut demo = Live::mock_for_preview();
+    demo.connect_and_scan();
+    assert!(!demo.available() && !demo.snapshot.attached);
 }

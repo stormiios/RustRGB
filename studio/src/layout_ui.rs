@@ -233,10 +233,10 @@ impl LayoutDraft {
             let q=rect(card.right()-20.-164.+i as f32*84.,y+3.,80.,29.);
             let a=response(ui,q,("ambience-mode",i),label,self.spatial==spatial,true);
             fill(ui.painter(),q,6,if self.spatial==spatial{SOFT}else{SURFACE});stroke(ui.painter(),q,6,if self.spatial==spatial{ACCENT}else{BORDER});centered(ui.painter(),q,label,12.,TEXT);
-            if pressed(ui,&a){self.spatial=spatial;self.drag=None;}
+            if pressed(ui,&a){self.spatial=spatial;self.drag=None;}a.on_hover_text(if spatial{"Romlig: krev bekreftet LED-kart for hver enhet."}else{"En farge: enkel skjermstyring uten romlig kart."});
         }
         }let source_y=y+52.;
-        let palette=if album{snapshot.filter(|s|s.album_ambience_active).and_then(|s|s.album_palette)}else{None};let source_label=if album{if snapshot.is_some_and(|s|s.album_waiting){"Venter pa nytt cover - lysutgang pauset"}else if palette.is_some(){"Spotify - aktiv lokal fargepalett (ikke coverbildet)"}else if snapshot.is_some_and(|s|s.album_ambience_active){"Venter pa Spotify-palett - eksempelfarger"}else{"Eksempelpalett - ingen cover lest"}}else if snapshot.is_some_and(|s|s.screen_ambience_active){"Primærskjerm · lesing aktiv · kun eksempelfarger her"}else{"Primærskjerm · eksempelfarger (ingen skjerm lest)"};
+        let uniform_sample=if !album&&!self.spatial{snapshot.filter(|s|s.screen_ambience_active&&!s.screen_waiting_black&&s.screen_ambience_target==Some(target)).and_then(|s|s.screen_ambience_last_rgb)}else{None};let palette=if album{snapshot.filter(|s|s.album_ambience_active).and_then(|s|s.album_palette)}else{None};let source_label=if album{if snapshot.is_some_and(|s|s.album_waiting){"Venter pa nytt cover - lysutgang pauset"}else if palette.is_some(){"Spotify - aktiv lokal fargepalett (ikke coverbildet)"}else if snapshot.is_some_and(|s|s.album_ambience_active){"Venter pa Spotify-palett - eksempelfarger"}else{"Eksempelpalett - ingen cover lest"}}else if snapshot.is_some_and(|s|s.screen_waiting_black){"Venter på skjermbilde - ingen nye lysfarger"}else if uniform_sample.is_some(){"Primærskjerm - faktisk analysert farge (ikke fysisk måling)"}else if snapshot.is_some_and(|s|s.screen_ambience_active){"Primærskjerm · lesing aktiv · kun eksempelfarger her"}else{"Primærskjerm · eksempelfarger (ingen skjerm lest)"};
         text(ui.painter(),x,source_y,source_label,11.5,QUIET);
         let canvas_w=if self.spatial{(w*0.53).min(385.)}else{w};
         let canvas=rect(x,source_y+23.,canvas_w,(card.bottom()-47.-(source_y+23.)).max(120.));
@@ -245,10 +245,10 @@ impl LayoutDraft {
             changed|=self.canvas_mode(ui,canvas,target,phase,album,palette);
             changed|=self.transform_controls(ui,rect(canvas.right()+19.,canvas.top(),w-canvas.width()-19.,canvas.height()),snapshot);
         }else{
-            let p=ui.painter();let c=synthetic(0.5,0.5,phase);fill(p,canvas,8,c);centered(p,canvas,"EKSEMPELFARGE · HELE SKJERMEN",13.,TEXT);
+            let p=ui.painter();let c=uniform_sample.map_or_else(||synthetic(0.5,0.5,phase),|[r,g,b]|Color32::from_rgb(r,g,b));fill(p,canvas,8,c);let label=if uniform_sample.is_some(){"ANALYSERT FARGE"}else{"EKSEMPELFARGE"};let caption=rect(canvas.center().x-105.,canvas.center().y-14.,210.,28.);fill(p,caption,6,Color32::from_black_alpha(160));centered(p,caption,label,13.,TEXT);
         }
         line(ui.painter(),pos2(x,card.bottom()-36.),pos2(card.right()-20.,card.bottom()-36.),BORDER);
-        let label=if album&&!matches!(target,0|1|4){"Album Ambience: kun MSI / HyperX. Govee forblir statisk."}else if matches!(target,0|1|4){if self.spatial{"Dra område og hjørne · bekreft hvert LED-kart før Bruk."}else{"Én farge for valgte USB-enheter. Ingen romlig kartlegging."}}else{"Screen Ambience støttes bare på MSI / HyperX; Govee forblir statisk."};
+        let label=if album&&!matches!(target,0|1|4){"Album Ambience: kun MSI / HyperX. Govee forblir statisk."}else if matches!(target,0|1|4){if self.spatial{"Dra område og hjørne · bekreft hvert LED-kart før Bruk."}else{"En farge per USB-mal. Velg Romlig for individuelt LED-kart."}}else{"Screen Ambience støttes bare på MSI / HyperX; Govee forblir statisk."};
         text(ui.painter(),x,card.bottom()-25.,label,12.,MUTED);
         let cx=controls.left()+18.;let cy=controls.top()+11.;let left=(controls.width()-36.)*0.51-9.;
         text(ui.painter(),cx,cy,"Intensitet",13.,TEXT);

@@ -580,3 +580,125 @@ mod spatial_tests {
         assert!(all.iter().all(|&c|c==BLUE));
     }
 }
+
+
+#[cfg(test)]
+mod gaming_motion_tests {
+    use super::*;
+
+    const W: usize = 64;
+    const H: usize = 36;
+    const FRAME_TIME: Duration = Duration::from_millis(200); // 5 Hz writes
+    const RED: [u8;3] = [255,0,0];
+    const BLUE: [u8;3] = [0,0,255];
+    const WHOLE: DeviceTransform = DeviceTransform {
+        center_x:0.5, center_y:0.5, width:1.0, height:1.0, rotation_deg:0.0,
+    };
+    const POSITIONS: [LedPosition;2] = [
+        LedPosition{x:0.15,y:0.5}, LedPosition{x:0.85,y:0.5},
+    ];
+    const SPATIAL: SampleOptions = SampleOptions {
+        brightness:65, saturation:100, black_bars:true, radius:0.035,
+    };
+    const UNIFORM: Options = Options {brightness:65,saturation:100};
+
+    fn frame_split(boundary:usize, left:[u8;3], right:[u8;3]) -> Vec<[u8;3]> {
+        (0..W*H).map(|i| if i%W<boundary {left} else {right}).collect()
+    }
+
+    fn cap_change(old:[u8;3], next:[u8;3]) {
+        // 240 units/s * .2s, with one byte of rounding tolerance.
+        for (a,b) in old.into_iter().zip(next) {
+            assert!(a.abs_diff(b)<=49, "{old:?} to {next:?}");
+        }
+    }
+
+    #[test]
+    fn equal_palette_motion_requires_spatial_sampling_not_uniform() {
+        let left_red = frame_split(W/2,RED,BLUE);
+        let left_blue = frame_split(W/2,BLUE,RED);
+        // Same global color histogram, different distribution. This is an
+        // intentional limitation of uniform fallback, not a frozen mapper.
+        let uniform_a = analyze_pixels(&left_red,W,H,Region::Global,UNIFORM).unwrap();
+        let uniform_b = analyze_pixels(&left_blue,W,H,Region::Global,UNIFORM).unwrap();
+        assert_eq!(uniform_a,uniform_b);
+        let targets_a=sample_leds(&left_red,W,H,WHOLE,&POSITIONS,SPATIAL).unwrap();
+        let targets_b=sample_leds(&left_blue,W,H,WHOLE,&POSITIONS,SPATIAL).unwrap();
+        assert_eq!(targets_a,[[166,0,0],[0,0,166]]);
+        assert_eq!(targets_b,[[0,0,166],[166,0,0]]);
+        let mut smooth=[Smoother::default(),Smoother::default()];
+        let first=[smooth[0].update(targets_a[0],FRAME_TIME),smooth[1].update(targets_a[1],FRAME_TIME)];
+        assert!(first[0][0]>0 && first[1][2]>0); // no zero-time black preframe
+        let mut before=first;
+        for _ in 0..8 {
+            before=[smooth[0].update(targets_a[0],FRAME_TIME),smooth[1].update(targets_a[1],FRAME_TIME)];
+        }
+        let after=[smooth[0].update(targets_b[0],FRAME_TIME),smooth[1].update(targets_b[1],FRAME_TIME)];
+        assert!(after[0][2]>=25 && after[1][0]>=25);
+        assert!(after[0][0].abs_diff(before[0][0])>=25 && after[1][2].abs_diff(before[1][2])>=25);
+        for i in 0..2 {cap_change(before[i],after[i]);}
+        println!("Same palette motion: uniform={uniform_a:?}; spatial 5Hz {before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn uniform_tracks_scene_color_proportions_without_calibration() {
+        let a=frame_split(8, RED, BLUE);
+        let b=frame_split(56, RED, BLUE);
+        let from = analyze_pixels(&a,W,H,Region::Global,UNIFORM).unwrap();
+        let to = analyze_pixels(&b,W,H,Region::Global,UNIFORM).unwrap();
+        assert!(from[2]>from[0] && to[0]>to[2]);
+        let mut smooth=Smoother::default();
+        let mut before=[0;3];
+        for _ in 0..8 {before=smooth.update(from,FRAME_TIME);}
+        let after=smooth.update(to,FRAME_TIME);
+        cap_change(before,after);
+        assert!(after[0]>before[0]+10 && after[2]+10<before[2]);
+        println!("Uniform scene shift 5Hz {before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn muted_dark_letterbox_and_single_black_frame_are_bounded() {
+        let mut smoother=Smoother::default();
+        let opts=SampleOptions {brightness:80,saturation:35,..SPATIAL};
+        let a=vec![[80,100,120];W*H];
+        let b=vec![[120,75,98];W*H];
+        let dark=vec![[5,8,12];W*H];
+        let mut bars=vec![[0;3];W*H];
+        for y in 9..27 {
+            for x in 16..48 { bars[y*W+x]=[55,75,200]; }
+        }
+        let full=vec![[55,75,200];W*H];
+        let mut previous=[0;3];
+        let center=[LedPosition{x:0.5,y:0.5}];
+        let scenes=[a,b,dark,bars.clone()];
+        for (index,scene) in scenes.iter().enumerate() {
+            let target=sample_leds(scene,W,H,WHOLE,&center,opts).unwrap()[0];
+            let next=smoother.update(target,FRAME_TIME);
+            cap_change(previous,next);
+            assert_ne!(next,previous,"scene {index} should react");
+            assert!(next.iter().all(|&c|c<=204));
+            previous=next;
+            for _ in 0..6 {
+                let next=smoother.update(target,FRAME_TIME);
+                cap_change(previous,next);
+                previous=next;
+            }
+        }
+        // Ignore bars maps to content consistently, independently of geometry.
+        let bar_target=sample_leds(&bars,W,H,WHOLE,&POSITIONS,opts).unwrap();
+        let full_target=sample_leds(&full,W,H,WHOLE,&POSITIONS,opts).unwrap();
+        assert_eq!(bar_target,full_target);
+        // A transient black frame is legitimate sample data; smoothing fades
+        // instead of instantly flashing off, then smoothly recovers.
+        let black=sample_leds(&vec![[0;3];W*H],W,H,WHOLE,&center,opts).unwrap()[0];
+        let after_black=smoother.update(black,FRAME_TIME);
+        cap_change(previous,after_black);
+        assert_ne!(after_black,[0;3]);
+        let recovered=smoother.update(full_target[0],FRAME_TIME);
+        cap_change(after_black,recovered);
+        assert_ne!(recovered,[0;3]);
+        println!("Transient black 5Hz {previous:?} -> {after_black:?} -> {recovered:?}");
+        // A very dim real scene can eventually become dark. Do not invent
+        // screen colors or disable valid black, and keep the output bounded.
+    }
+}

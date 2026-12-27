@@ -25,6 +25,9 @@ trait Source {
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<Option<[u8; 3]>>;
     fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()>;
+    fn waiting_black(&self) -> bool {
+        false
+    }
 }
 impl Source for PrimaryCapture {
     fn sample_color(
@@ -52,6 +55,9 @@ impl Source for PrimaryCapture {
     }
     fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         self.guard_write(cancelled).map_err(capture_error)
+    }
+    fn waiting_black(&self) -> bool {
+        PrimaryCapture::waiting_black(self)
     }
 }
 struct Runtime<S> {
@@ -114,6 +120,9 @@ impl Ambience {
     ) -> io::Result<Option<[u8; 3]>> {
         self.0.step(brightness, Instant::now(), cancelled)
     }
+    pub(crate) fn waiting_black(&self) -> bool {
+        self.0.source.waiting_black()
+    }
     pub(crate) fn guard_write(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         self.0.guard(cancelled)
     }
@@ -136,6 +145,9 @@ trait SpatialSource {
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<Option<SpatialVectors>>;
     fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()>;
+    fn waiting_black(&self) -> bool {
+        false
+    }
 }
 impl SpatialSource for PrimaryCapture {
     fn sample_vectors(
@@ -155,6 +167,9 @@ impl SpatialSource for PrimaryCapture {
     }
     fn guard(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         self.guard_write(cancelled).map_err(capture_error)
+    }
+    fn waiting_black(&self) -> bool {
+        PrimaryCapture::waiting_black(self)
     }
 }
 fn sample_spatial_pixels(
@@ -289,6 +304,9 @@ impl SpatialAmbience {
         cancelled: &impl Fn() -> bool,
     ) -> io::Result<Option<SpatialVectors>> {
         self.0.step(brightness, Instant::now(), cancelled)
+    }
+    pub(crate) fn waiting_black(&self) -> bool {
+        self.0.source.waiting_black()
     }
     pub(crate) fn guard_write(&mut self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         self.0.guard(cancelled)
@@ -539,5 +557,155 @@ mod tests {
                 .is_none()
         );
         assert_eq!(r.source.calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod moving_tests {
+    use super::*;
+    use crate::{DeviceTransform, LedPosition, SpatialDevice, SpatialPlan};
+    struct Moving {
+        rgb: Option<[u8; 3]>,
+        waiting: bool,
+    }
+    impl Source for Moving {
+        fn sample_color(
+            &mut self,
+            level: u8,
+            _: &impl Fn() -> bool,
+        ) -> io::Result<Option<[u8; 3]>> {
+            Ok(self
+                .rgb
+                .map(|c| c.map(|v| (u16::from(v) * u16::from(level) / 100) as u8)))
+        }
+        fn guard(&mut self, _: &impl Fn() -> bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn waiting_black(&self) -> bool {
+            self.waiting
+        }
+    }
+    #[test]
+    fn uniform_moving_source_and_black_wait_no_stale_output() {
+        let t = Instant::now();
+        let mut r = Runtime::new(
+            Moving {
+                rgb: Some([255, 0, 0]),
+                waiting: false,
+            },
+            t,
+        );
+        let first = r.step(100, t, &|| false).unwrap().unwrap();
+        assert!(first[0] > 0 && first[2] == 0);
+        let mut last = first;
+        for i in 1..8 {
+            last = r
+                .step(100, t + Duration::from_millis(i * 200), &|| false)
+                .unwrap()
+                .unwrap();
+        }
+        r.source.rgb = None;
+        r.source.waiting = true;
+        assert!(
+            r.step(100, t + Duration::from_millis(1600), &|| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(r.source.waiting_black());
+        r.source.rgb = Some([0, 0, 255]);
+        r.source.waiting = false;
+        let next = r
+            .step(100, t + Duration::from_millis(1800), &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(next[0] < last[0] && next[2] > 0 && next[0] > 0);
+        assert!(
+            r.step(100, t + Duration::from_millis(1801), &|| false)
+                .unwrap()
+                .is_none()
+        );
+    }
+    struct MovingSpatial {
+        flip: bool,
+        waiting: bool,
+    }
+    impl SpatialSource for MovingSpatial {
+        fn sample_vectors(
+            &mut self,
+            plan: &SpatialPlan,
+            level: u8,
+            cancelled: &impl Fn() -> bool,
+        ) -> io::Result<Option<SpatialVectors>> {
+            if self.waiting {
+                return Ok(None);
+            }
+            let pixels: Vec<_> = (0..64 * 36)
+                .map(|i| {
+                    if (i % 64 < 32) ^ self.flip {
+                        [255, 0, 0]
+                    } else {
+                        [0, 0, 255]
+                    }
+                })
+                .collect();
+            sample_spatial_pixels(plan, &pixels, 64, 36, level, cancelled).map(Some)
+        }
+        fn guard(&mut self, _: &impl Fn() -> bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn waiting_black(&self) -> bool {
+            self.waiting
+        }
+    }
+    #[test]
+    fn spatial_moving_source_and_black_wait_preserves_smoothing() {
+        let t = Instant::now();
+        let plan = SpatialPlan {
+            fps: 30,
+            devices: vec![SpatialDevice {
+                slot: 0,
+                transform: DeviceTransform {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    width: 1.,
+                    height: 1.,
+                    rotation_deg: 0.,
+                },
+                positions: vec![
+                    LedPosition { x: 0.2, y: 0.5 },
+                    LedPosition { x: 0.8, y: 0.5 },
+                ],
+                geometry_id: "fixture".into(),
+                calibrated: true,
+            }],
+        };
+        let mut r = SpatialRuntime::new(
+            MovingSpatial {
+                flip: false,
+                waiting: false,
+            },
+            plan,
+            t,
+        );
+        let first = r.step(100, t, &|| false).unwrap().unwrap()[0]
+            .clone()
+            .unwrap();
+        assert!(first[0][0] > first[0][2] && first[1][2] > first[1][0]);
+        r.source.waiting = true;
+        assert!(
+            r.step(100, t + Duration::from_millis(200), &|| false)
+                .unwrap()
+                .is_none()
+        );
+        r.source.waiting = false;
+        r.source.flip = true;
+        let next = r
+            .step(100, t + Duration::from_millis(400), &|| false)
+            .unwrap()
+            .unwrap()[0]
+            .clone()
+            .unwrap();
+        assert!(next[0][2] > 0 && next[1][0] > 0);
+        assert_ne!(first, next);
     }
 }

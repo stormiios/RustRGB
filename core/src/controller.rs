@@ -45,9 +45,13 @@ impl Default for DeviceStatus {
 pub struct Snapshot {
     pub devices: [DeviceStatus; 3],
     pub attached: bool,
+    pub backend_path: Option<PathBuf>,
     pub busy: bool,
     pub active: bool,
     pub message: String,
+    pub last_error: Option<String>,
+    pub screen_frames_sent: u64,
+    pub screen_waiting_black: bool,
     pub last_scan: Option<Instant>,
     pub screen_ambience_active: bool,
     pub screen_ambience_target: Option<usize>,
@@ -67,9 +71,13 @@ impl Default for Snapshot {
         Self {
             devices: std::array::from_fn(|_| DeviceStatus::default()),
             attached: false,
+            backend_path: None,
             busy: false,
             active: false,
             message: "No hardware scanned".into(),
+            last_error: None,
+            screen_frames_sent: 0,
+            screen_waiting_black: false,
             last_scan: None,
             screen_ambience_active: false,
             screen_ambience_target: None,
@@ -87,6 +95,36 @@ impl Default for Snapshot {
     }
 }
 impl Snapshot {
+    /// Same observed status gate used by frontend and worker. Historical scan
+    /// authorizes nothing itself; actual Apply still revalidates exact devices.
+    pub fn apply_block_reason(&self, p: Profile) -> Option<String> {
+        if let Err(e) = p.validate() {
+            return Some(e.to_string());
+        }
+        if self.busy {
+            return Some("En operasjon pågår. Vent på resultatet.".into());
+        }
+        if p.target != 2 && !self.attached {
+            return Some("Koble til bekreftet lokal OpenRGB og søk etter enheter først.".into());
+        }
+        if self.last_scan.is_none() {
+            return Some("Ingen vellykket enhetssøk ennå. Velg Koble til og søk.".into());
+        }
+        for (i, d) in self.devices.iter().enumerate() {
+            if p.selected(i) {
+                if !d.supports_color || !d.supports_brightness {
+                    return Some(format!(
+                        "{} kan ikke styres: {}. Søk på nytt.",
+                        TARGET_NAMES[i], d.detail
+                    ));
+                }
+                if p.effect != 0 && !d.supports_effects {
+                    return Some(format!("{} støtter ikke denne effekten.", TARGET_NAMES[i]));
+                }
+            }
+        }
+        None
+    }
     pub fn target_capabilities(&self, target: usize) -> (bool, bool, bool) {
         match target {
             0..=2 => {
@@ -109,6 +147,8 @@ impl Snapshot {
 }
 pub enum Command {
     Connect(PathBuf),
+    /// Explicit read-only adoption+scan. None discovers only the actual verified localhost SDK process image.
+    ConnectAndScan(Option<PathBuf>),
     Disconnect,
     Scan,
     Apply(Profile),
@@ -145,7 +185,10 @@ impl Controller {
         }
         let guard = unsafe { OwnedHandle::from_raw_handle(handle as _) };
         if status == ERROR_ALREADY_EXISTS {
-            return Err(Error::other("Another RustRGB instance is already running"));
+            return Err(Error::new(
+                io::ErrorKind::AlreadyExists,
+                "RustRGB kjører allerede. Bruk det eksisterende LIVE-vinduet.",
+            ));
         }
         Self::spawn(Some(guard))
     }
@@ -184,6 +227,18 @@ impl Controller {
                 validate_spatial_mode(*p, plan, &self.snapshot().spatial_geometry, true)?
             }
             _ => {}
+        }
+        let profile = match &command {
+            Command::Apply(p)
+            | Command::ApplyScreenAmbience(p)
+            | Command::ApplySpatialAmbience(p, _)
+            | Command::ApplyAlbumAmbience(p, _) => Some(*p),
+            _ => None,
+        };
+        if let Some(p) = profile {
+            if let Some(reason) = self.snapshot().apply_block_reason(p) {
+                return Err(Error::other(reason));
+            }
         }
         let token = self.cancel.load(Ordering::Acquire);
         if self
@@ -232,6 +287,7 @@ struct State {
     proofs: [Option<sdk::GeometryProof>; 2],
     spatial_last: [Option<Vec<[u8; 3]>>; 2],
     spatial_last_sent: Option<Instant>,
+    screen_last_sent: Option<Instant>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -250,6 +306,7 @@ impl Default for State {
             proofs: Default::default(),
             spatial_last: Default::default(),
             spatial_last_sent: None,
+            screen_last_sent: None,
         }
     }
 }
@@ -316,10 +373,12 @@ impl State {
         self.snapshot.album_palette = None;
         self.spatial_last = Default::default();
         self.spatial_last_sent = None;
+        self.screen_last_sent = None;
         self.snapshot.spatial_active = false;
         self.snapshot.spatial_target_fps = None;
         self.snapshot.spatial_sent_fps = None;
         self.snapshot.screen_ambience_active = false;
+        self.snapshot.screen_waiting_black = false;
         self.snapshot.screen_ambience_target = None;
         self.snapshot.screen_ambience_last_rgb = None;
         self.start = None;
@@ -344,10 +403,49 @@ impl State {
         self.stop();
         self.backend.request_stop()?;
         self.snapshot.attached = false;
+        self.snapshot.backend_path = None;
         self.clear_geometry();
         for d in &mut self.snapshot.devices[..2] {
             lost(d, "SDK detached; scan again");
         }
+        Ok(())
+    }
+    fn invalidate_scan(&mut self) {
+        self.clear_geometry();
+        self.snapshot.last_scan = None;
+        self.lamp = None;
+        for d in &mut self.snapshot.devices {
+            lost(d, "Søk ikke fullført");
+        }
+    }
+    fn connect_existing(
+        &mut self,
+        selected: Option<&std::path::Path>,
+        c: &Cancel,
+    ) -> io::Result<()> {
+        free()?;
+        check(c)?;
+        if self.snapshot.attached {
+            if selected.is_some() {
+                return Err(Error::other(
+                    "Koble fra før du velger en annen OpenRGB-fil.",
+                ));
+            }
+            if let Err(e) = require_backend(&mut self.backend) {
+                let _ = self.disconnect();
+                return Err(e);
+            }
+            check(c)?;
+            return Ok(());
+        }
+        let path = self.backend.connect_existing(selected)?;
+        if let Err(e) = check(c).and_then(|_| require_backend(&mut self.backend)) {
+            let _ = self.disconnect();
+            return Err(e);
+        }
+        self.snapshot.attached = true;
+        self.snapshot.backend_path = Some(path);
+        self.snapshot.message = "OpenRGB verified; scan devices".into();
         Ok(())
     }
     fn cancelled_completion(&mut self, is_scan: bool, was_connect: bool, applied: Option<Profile>) {
@@ -356,10 +454,7 @@ impl State {
             let _ = self.disconnect();
         }
         if is_scan {
-            self.clear_geometry();
-            self.snapshot.devices = std::array::from_fn(|_| DeviceStatus::default());
-            self.snapshot.last_scan = None;
-            self.lamp = None;
+            self.invalidate_scan();
         }
         if let Some(p) = applied {
             self.invalidate_target_geometry(p);
@@ -376,26 +471,42 @@ impl State {
             "Cancelled; in-flight commands may already have been sent. Scan again.".into();
     }
     fn monitor(&mut self) {
-        if self.snapshot.attached && !matches!(self.backend.ready(), Ok(true)) {
-            let _ = self.disconnect();
-            self.snapshot.message = "OpenRGB no longer verified; sending stopped".into();
+        if self.snapshot.attached {
+            match self.backend.ready() {
+                Ok(true) => {}
+                result => {
+                    let detail = match result {
+                        Err(e) => e.to_string(),
+                        _ => "OpenRGB SDK no longer available".into(),
+                    };
+                    let _ = self.disconnect();
+                    self.snapshot.last_error = Some(detail.clone());
+                    self.snapshot.message =
+                        format!("OpenRGB no longer verified; sending stopped. {detail}");
+                }
+            }
         }
     }
     fn command(&mut self, cmd: Command, c: &Cancel) -> io::Result<()> {
         self.stop();
+        self.snapshot.last_error = None;
         check(c)?;
+        if let Some(p) = match &cmd {
+            Command::Apply(p)
+            | Command::ApplyScreenAmbience(p)
+            | Command::ApplySpatialAmbience(p, _)
+            | Command::ApplyAlbumAmbience(p, _) => Some(*p),
+            _ => None,
+        } {
+            if let Some(reason) = self.snapshot.apply_block_reason(p) {
+                return Err(Error::other(reason));
+            }
+        }
         match cmd {
-            Command::Connect(path) => {
-                free()?;
-                self.backend
-                    .start_or_adopt(&path, std::path::Path::new(""))?;
-                if let Err(e) = check(c).and_then(|_| require_backend(&mut self.backend)) {
-                    let _ = self.disconnect();
-                    return Err(e);
-                }
-                self.snapshot.attached = true;
-                self.snapshot.message = "OpenRGB verified; scan devices".into();
-                Ok(())
+            Command::Connect(path) => self.connect_existing(Some(&path), c),
+            Command::ConnectAndScan(path) => {
+                self.connect_existing(path.as_deref(), c)?;
+                self.scan(c)
             }
             Command::Disconnect => {
                 self.disconnect()?;
@@ -472,7 +583,9 @@ impl State {
                 }
                 Err(e) => {
                     self.disconnect()?;
-                    self.snapshot.message = format!("SDK unavailable: {e}");
+                    let detail = format!("OpenRGB USB scan failed: {e}");
+                    self.snapshot.last_error = Some(detail.clone());
+                    self.snapshot.message = detail;
                 }
             }
         }
@@ -510,7 +623,11 @@ impl State {
         };
         check(c)?;
         self.snapshot.last_scan = Some(Instant::now());
-        self.snapshot.message = "Scan finished; status is historical; Apply revalidates".into();
+        self.snapshot.message = if let Some(e) = &self.snapshot.last_error {
+            format!("Scan finished with USB error: {e}. PC light status shown separately.")
+        } else {
+            "Scan finished; status is historical; Apply revalidates".into()
+        };
         Ok(())
     }
 
@@ -544,6 +661,9 @@ impl State {
         check(c)?;
         // The plan is now frozen and bound to the freshly opened exact SDK descriptor.
         let fps = plan.fps;
+        if !album {
+            self.snapshot.screen_frames_sent = 0;
+        }
         if album {
             self.album = Some(album_runtime::AlbumAmbience::start(plan, &|| {
                 check(c).is_err()
@@ -564,7 +684,9 @@ impl State {
         self.snapshot.spatial_target_fps = Some(fps);
         self.tick_spatial(c)?;
         self.snapshot.active = true;
-        self.snapshot.message = if album && self.snapshot.album_waiting {
+        self.snapshot.message = if !album && self.snapshot.screen_waiting_black {
+            "Screen Ambience: black/loading frame detected. Output paused; try borderless/windowed on primary display.".into()
+        } else if album && self.snapshot.album_waiting {
             "Album Ambience waiting for fresh same-session cover; no writes while invalid.".into()
         } else if album {
             format!(
@@ -617,8 +739,17 @@ impl State {
             (frame, Some(palette.colors))
         } else if let Some(spatial) = spatial.as_mut() {
             let Some(frame) = spatial.step(self.profile.level, &|| check(c).is_err())? else {
+                if spatial.waiting_black() {
+                    self.snapshot.screen_waiting_black = true;
+                    self.snapshot.message="Screen Ambience: black/loading frame detected. Output paused; try borderless/windowed on primary display.".into();
+                }
                 return Ok(());
             };
+            if self.snapshot.screen_waiting_black {
+                self.snapshot.message =
+                    "Screen Ambience resumed from fresh nonblack frame; output active.".into();
+            }
+            self.snapshot.screen_waiting_black = false;
             (frame, None)
         } else {
             return Err(Error::other("Spatial source missing"));
@@ -701,6 +832,10 @@ impl State {
             self.snapshot.album_waiting = false;
         }
         if sent.into_iter().any(|v| v) {
+            if self.snapshot.screen_ambience_active {
+                self.snapshot.screen_frames_sent =
+                    self.snapshot.screen_frames_sent.saturating_add(1);
+            }
             let now = Instant::now();
             self.snapshot.spatial_sent_fps = self
                 .spatial_last_sent
@@ -753,6 +888,7 @@ impl State {
         }
         check(c)?;
         if screen {
+            self.snapshot.screen_frames_sent = 0;
             // USB preflight complete, no capture in profile load, startup/idle, Govee/All or preview.
             require_backend(&mut self.backend)?;
             check(c)?;
@@ -777,7 +913,7 @@ impl State {
             self.snapshot.message = "Color sent; verify actual lights".into();
         } else {
             self.snapshot.active = true;
-            self.snapshot.message = if screen{"Screen Ambience active: primary display, uniform USB color, max 5 Hz. Stop ends capture and further sending."}else{"Effect sending active; Stop ends further sending"}.into();
+            self.snapshot.message = if screen && self.snapshot.screen_waiting_black{"Screen Ambience: black/loading frame detected. Output paused; try borderless/windowed on primary display."}else if screen{"Screen Ambience active: primary display, uniform USB color, max 5 Hz. Stop ends capture and further sending."}else{"Effect sending active; Stop ends further sending"}.into();
         }
         Ok(())
     }
@@ -791,6 +927,14 @@ impl State {
         };
         let screen = self.profile.effect == SCREEN_AMBIENCE;
         let (color, effective, first) = if screen {
+            let cooldown =
+                Duration::from_nanos(1_000_000_000u64.div_ceil(SPATIAL_SAFE_RATE_CAP as u64));
+            if self
+                .screen_last_sent
+                .is_some_and(|last| last.elapsed() < cooldown)
+            {
+                return Ok(());
+            }
             if self.profile.selected(2) || self.lan.is_some() || self.sdk.is_none() {
                 return Err(Error::other("Screen Ambience USB-only guard"));
             }
@@ -801,8 +945,17 @@ impl State {
                 .as_mut()
                 .ok_or_else(|| Error::other("Screen capture inactive"))?;
             let Some(rgb) = capture.step(self.profile.level, &|| check(c).is_err())? else {
+                if capture.waiting_black() {
+                    self.snapshot.screen_waiting_black = true;
+                    self.snapshot.message="Screen Ambience: black/loading frame detected. Output paused; try borderless/windowed on primary display.".into();
+                }
                 return Ok(());
             };
+            if self.snapshot.screen_waiting_black {
+                self.snapshot.message =
+                    "Screen Ambience resumed from fresh nonblack frame; output active.".into();
+            }
+            self.snapshot.screen_waiting_black = false;
             check(c)?;
             // Analyzer already applies intensity; never scale twice. First is true until first successful sample.
             (rgb, rgb, self.last.is_none())
@@ -843,14 +996,22 @@ impl State {
                     let result = check(c)
                         .and_then(|_| require_backend(backend))
                         .and_then(|_| {
-                            s.color_guarded(i, effective, first, || {
+                            let mut authorize = || {
                                 check(c)?;
                                 require_backend(backend)?;
                                 if let Some(capture) = capture.as_mut() {
                                     capture.guard_write(&|| check(c).is_err())?;
                                 }
                                 check(c)
-                            })
+                            };
+                            if screen {
+                                let d = s.devices[i]
+                                    .ok_or_else(|| Error::other("Verified USB target missing"))?;
+                                let colors = vec![effective; usize::from(d.count)];
+                                s.colors_guarded(i, &colors, first, &mut authorize)
+                            } else {
+                                s.color_guarded(i, effective, first, &mut authorize)
+                            }
                         });
                     if let Err(e) = result {
                         let earlier = (0..3)
@@ -868,6 +1029,9 @@ impl State {
             }
             self.last = Some(effective);
             if screen {
+                self.screen_last_sent = Some(Instant::now());
+                self.snapshot.screen_frames_sent =
+                    self.snapshot.screen_frames_sent.saturating_add(1);
                 self.snapshot.screen_ambience_last_rgb = Some(effective);
             }
         }
@@ -898,8 +1062,8 @@ fn run(
         match r {
             Ok((cmd, token)) => {
                 active_token = token;
-                let is_scan = matches!(&cmd, Command::Scan);
-                let was_connect = matches!(&cmd, Command::Connect(_));
+                let is_scan = matches!(&cmd, Command::Scan | Command::ConnectAndScan(_));
+                let was_connect = matches!(&cmd, Command::Connect(_) | Command::ConnectAndScan(_));
                 let applied = if let Command::Apply(p)
                 | Command::ApplyScreenAmbience(p)
                 | Command::ApplySpatialAmbience(p, _)
@@ -920,6 +1084,7 @@ fn run(
                         let _ = s.disconnect();
                     }
                     s.stop();
+                    s.snapshot.last_error = Some(e.to_string());
                     s.snapshot.message = e.to_string();
                     if let Some(p) = applied {
                         s.invalidate_target_geometry(p);
@@ -929,11 +1094,8 @@ fn run(
                             }
                         }
                     }
-                    if is_scan && check(&gate).is_err() {
-                        s.clear_geometry();
-                        s.snapshot.devices = std::array::from_fn(|_| DeviceStatus::default());
-                        s.lamp = None;
-                        s.snapshot.last_scan = None;
+                    if is_scan {
+                        s.invalidate_scan();
                     }
                 }
             }
@@ -961,6 +1123,7 @@ fn run(
                                 }
                             }
                         }
+                        s.snapshot.last_error = Some(e.to_string());
                         s.snapshot.message = e.to_string();
                     }
                 }
@@ -1104,4 +1267,50 @@ fn album_requires_separate_command_and_approved_usb() {
     assert!(!worker.snapshot().album_ambience_active);
     assert!(Profile { target: 3, ..p }.validate().is_err());
     assert!(Profile { level: 71, ..p }.validate().is_err());
+}
+
+#[test]
+fn apply_gate_requires_successful_scan_without_layout_for_uniform() {
+    let mut s = Snapshot::default();
+    let p = Profile {
+        target: 1,
+        effect: SCREEN_AMBIENCE,
+        ..Default::default()
+    };
+    assert!(s.apply_block_reason(p).is_some());
+    s.attached = true;
+    s.devices[1] = DeviceStatus {
+        state: DeviceState::Connected,
+        detail: "mock".into(),
+        supports_color: true,
+        supports_brightness: true,
+        supports_effects: true,
+        zones: Some((1, 1)),
+        leds: Some(87),
+    };
+    assert!(s.apply_block_reason(p).is_some());
+    s.last_scan = Some(Instant::now());
+    assert!(s.apply_block_reason(p).is_none());
+    assert!(s.spatial_geometry[1].is_none());
+    s.last_scan = None;
+    assert!(s.apply_block_reason(p).is_some());
+}
+#[test]
+fn failed_scan_clears_capabilities_and_geometry() {
+    let mut s = State::default();
+    s.snapshot.last_scan = Some(Instant::now());
+    s.snapshot.devices[0].supports_color = true;
+    s.invalidate_scan();
+    assert!(s.snapshot.last_scan.is_none());
+    assert!(!s.snapshot.devices[0].supports_color);
+    assert!(s.snapshot.spatial_geometry[0].is_none());
+}
+
+#[test]
+fn busy_connect_and_scan_rejected_without_native_discovery() {
+    let worker = Controller::spawn(None).unwrap();
+    worker.busy.store(true, Ordering::Release);
+    assert!(worker.submit(Command::ConnectAndScan(None)).is_err());
+    assert!(!worker.snapshot().attached);
+    worker.busy.store(false, Ordering::Release);
 }

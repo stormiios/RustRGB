@@ -82,6 +82,7 @@ fn sv_point(r:Rect,s:f32,v:f32)->Pos2{pos2(r.left()+r.width()*s,r.top()+r.height
 fn point_sv(r:Rect,p:Pos2)->(f32,f32){(((p.x-r.left())/r.width()).clamp(0.,1.),(1.-(p.y-r.top())/r.height()).clamp(0.,1.))}
 
 fn screen_supported(target:usize)->bool{matches!(target,1|2|4)}
+fn initial_screen_spatial(live:bool,calibrated:bool)->bool{!live||calibrated}
 fn synthetic_screen(t:f32)->Color32 {
     // Pure illustration, not screen data. Slowly blend between sample hues.
     let samples=[[55.,128.,201.],[125.,198.,214.],[225.,157.,106.],[119.,101.,184.]];
@@ -207,7 +208,7 @@ fn saturation(ui:&mut Ui,r:Rect,h:f32,s:&mut f32,v:&mut f32)->bool{
 impl Studio {
     fn edit(&mut self){self.hex=hex(self.draft.color());self.status="Utkast endret · ikke sendt til maskinvare".into();}
     fn choose_target(&mut self,i:usize){self.target=i;self.layout.choose_target(core_target(i));self.album_layout.choose_target(core_target(i));self.active=false;if (self.target==0||self.target==3)&&!matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.draft.effect=Effect::Solid;}self.status=format!("Utkast for {}",DEVICES[i].0);}
-    fn load_profile(&mut self,i:usize){self.profile=i;self.draft=self.profiles[i].draft;if let Some(target)=self.profiles[i].target{self.target=target;}self.layout.choose_target(core_target(self.target));self.album_layout.choose_target(core_target(self.target));if (self.target==0||self.target==3)&&!matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.draft.effect=Effect::Solid;}self.edit();self.profile_menu=false;self.active=false;self.status=format!("Profilutkast «{}» valgt",self.profiles[i].name);}
+    fn load_profile(&mut self,i:usize){self.profile=i;self.draft=self.profiles[i].draft;if let Some(target)=self.profiles[i].target{self.target=target;}self.layout.choose_target(core_target(self.target));self.album_layout.choose_target(core_target(self.target));if self.draft.effect==Effect::Ambience{self.layout.spatial=initial_screen_spatial(self.live.is_some(),self.live.as_ref().is_some_and(|l|self.layout.plan(core_target(self.target),&l.snapshot).is_some()));}if (self.target==0||self.target==3)&&!matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.draft.effect=Effect::Solid;}self.edit();self.profile_menu=false;self.active=false;self.status=format!("Profilutkast «{}» valgt",self.profiles[i].name);}
     fn preview_color(&self)->Color32{ if self.draft.effect==Effect::Album{let t=if self.active&&self.live.is_none()&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.}; return layout_ui::album_color(0.5,0.5,t,None);}
         if self.draft.effect==Effect::Ambience{
             let t=if self.active&&self.live.is_none()&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.};
@@ -219,7 +220,7 @@ impl Studio {
     }
     fn select_screen_ambience(&mut self)->bool{
         if !screen_supported(self.target){self.status="Skjermstyring støttes foreløpig bare på USB-enheter.".into();return false;}
-        match rustrgb::builtin_profile(20,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.layout.spatial=true;self.layout.choose_target(core_target(self.target));self.active=false;self.preset_open=false;self.status="Screen Ambience valgt som utkast · ingen skjermlesing".into();true},Err(e)=>{self.status=e.to_string();false}}
+        match rustrgb::builtin_profile(20,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.layout.spatial=initial_screen_spatial(self.live.is_some(),self.live.as_ref().is_some_and(|l|self.layout.plan(p.target,&l.snapshot).is_some()));self.layout.choose_target(core_target(self.target));self.active=false;self.preset_open=false;self.status="Screen Ambience valgt som utkast · ingen skjermlesing".into();true},Err(e)=>{self.status=e.to_string();false}}
     }
     fn select_album_ambience(&mut self)->bool{
         if !screen_supported(self.target){self.status="Album Ambience: kun MSI / HyperX / Begge USB.".into();return false;}
@@ -251,7 +252,7 @@ impl Studio {
             if pressed(ui,&a){self.tab=tab;self.profile_menu=false;}a.on_hover_text(label);
         }
         let badge=rect(r.right()-112.,r.top()+11.,96.,26.);
-        fill(ui.painter(),badge,6,Color32::from_rgb(29,41,48));stroke(ui.painter(),badge,6,Color32::from_rgb(49,74,87));centered(ui.painter(),badge,if self.live.is_some(){"LIVE MODE"}else{"UI PREVIEW"},10.5,ACCENT);
+        fill(ui.painter(),badge,6,Color32::from_rgb(29,41,48));stroke(ui.painter(),badge,6,Color32::from_rgb(49,74,87));centered(ui.painter(),badge,if let Some(l)=&self.live{if l.available(){"LIVE"}else if l.already_running{"LUKK KOPI"}else{"UTILGJENGELIG"}}else{"UI PREVIEW"},10.5,ACCENT);
     }
     fn sidebar(&mut self,ui:&mut Ui,r:Rect){
         fill(ui.painter(),r,0,NAV);line(ui.painter(),r.right_top(),r.right_bottom(),BORDER);
@@ -259,7 +260,7 @@ impl Studio {
         text(ui.painter(),x,r.top()+21.,"Enheter",20.,TEXT);
         text(ui.painter(),x,r.top()+48.,"Velg mål for utkast",12.,QUIET);
         text(ui.painter(),x,r.top()+83.,if self.live.is_some(){"SISTE SØK"}else{"ILLUSTRATIV LISTE"},10.8,QUIET);
-        let count=rect(r.right()-44.,r.top()+78.,26.,22.);fill(ui.painter(),count,6,SOFT);centered(ui.painter(),count,"3",11.,MUTED);
+        let count=rect(r.right()-44.,r.top()+78.,26.,22.);fill(ui.painter(),count,6,SOFT);let count_text=self.live.as_ref().map_or("3".into(),|l|l.snapshot.devices.iter().filter(|d|d.state==rustrgb::DeviceState::Connected).count().to_string());centered(ui.painter(),count,count_text,11.,MUTED);
         for (row,i) in [1usize,2,3,4,0].into_iter().enumerate(){let (name,sub,ic)=&DEVICES[i];
             let q=rect(x-5.,r.top()+105.+row as f32*55.,r.width()-26.,47.);
             let sel=self.target==i;
@@ -286,11 +287,11 @@ impl Studio {
         let bottom=rect(x-3.,r.bottom()-52.,r.width()-27.,34.);
         fill(ui.painter(),bottom,7,Color32::from_rgb(25,36,44));stroke(ui.painter(),bottom,7,BORDER);
         ui.painter().circle_filled(pos2(bottom.left()+14.,bottom.center().y),3.5,ACCENT);
-        text(ui.painter(),bottom.left()+25.,bottom.top()+9.,if self.live.is_some(){"LOKAL KONTROLL"}else{"LOKAL UI-PROTOTYPE"},10.5,MUTED);
+        text(ui.painter(),bottom.left()+25.,bottom.top()+9.,if let Some(l)=&self.live{if l.snapshot.attached{"LOKAL KONTROLL"}else{"IKKE TILKOBLET"}}else{"LOKAL UI-PROTOTYPE"},10.5,MUTED);
     }
     fn header(&mut self,ui:&mut Ui,r:Rect){
         let title=match self.tab{Tab::Lighting if self.target==1&&r.width()>720.=>"MSI B760M Gaming Plus WiFi",Tab::Lighting=>DEVICES[self.target].0,Tab::Devices=>"Enheter",Tab::Profiles=>"Profiler",Tab::Settings=>"Innstillinger"};
-        text(ui.painter(),r.left(),r.top()+3.,if self.tab==Tab::Lighting{"BELYSNING  /  FORHÅNDSVISNING"}else{"STUDIO  /  FORHÅNDSVISNING"},10.5,QUIET);
+        text(ui.painter(),r.left(),r.top()+3.,if self.live.as_ref().is_some_and(|l|l.available()){if self.tab==Tab::Lighting{"BELYSNING  /  LIVE"}else{"STUDIO  /  LIVE"}}else if self.live.is_some(){"STUDIO  /  UTILGJENGELIG"}else if self.tab==Tab::Lighting{"BELYSNING  /  DEMO"}else{"STUDIO  /  DEMO"},10.5,QUIET);
         text(ui.painter(),r.left(),r.top()+21.,title,if r.width()>720.{23.5}else{22.},TEXT);
         let q=rect(r.right()-137.,r.top()+21.,137.,32.);
         let name=self.profiles[self.profile].name.clone();
@@ -300,6 +301,15 @@ impl Studio {
         text(ui.painter(),q.left()+27.,q.top()+10.,name,13.,TEXT);
         icon(ui.painter(),pos2(q.right()-16.,q.center().y),Icon::Chevron,MUTED,16.);
         if pressed(ui,&a){self.profile_menu=!self.profile_menu;}
+        if let Some(l)=&self.live{
+            if self.tab==Tab::Lighting&&!l.snapshot.busy&&!l.closing{
+                let p=self.draft.core(self.target);
+                let album=self.draft.effect==Effect::Album;let spatial=album||(self.draft.effect==Effect::Ambience&&self.layout.spatial);
+                let plan=if album{self.album_layout.plan(p.target,&l.snapshot)}else if spatial{self.layout.plan(p.target,&l.snapshot)}else{None};
+                let reason=l.apply_block_reason(p,plan.as_ref()).or_else(||(spatial&&plan.is_none()).then(||if album{"Album Ambience krever bekreftede LED-kart for USB-enhetene.".into()}else{"Velg LED-kart og bekreft hvert USB-kart, eller velg Én farge.".into()}));
+                if let Some(reason)=reason{let rr=rect(r.left(),r.top()+57.,r.width(),16.);let painter=ui.painter().with_clip_rect(rr);text(&painter,rr.left(),rr.top(),reason.as_str(),11.5,MUTED);ui.interact(rr,ui.id().with("apply-block-inline"),Sense::hover()).on_hover_text(reason);}
+            }
+        }
     }
     fn profile_dropdown(&mut self,ui:&mut Ui,header:Rect){
         if !self.profile_menu{return;}
@@ -404,20 +414,27 @@ impl Studio {
     fn live_devices(&mut self,ui:&mut Ui,r:Rect){
         let Some(l)=self.live.as_mut() else{return;};
         let mut chosen=None;
-        let setup=rect(r.left(),r.top(),r.width(),111.);panel(ui.painter(),setup);
-        text(ui.painter(),setup.left()+16.,setup.top()+13.,"Lokal OpenRGB",17.,TEXT);
-        text(ui.painter(),setup.left()+16.,setup.top()+37.,if l.snapshot.attached{"Verifisert eksisterende backend · ekstern prosess beholdes"}else{"Start offisiell OpenRGB manuelt på 127.0.0.1:6742."},12.,MUTED);
-        let path=rect(setup.left()+16.,setup.top()+63.,setup.width()-264.,30.);
-        fill(ui.painter(),path,6,SOFT);stroke(ui.painter(),path,6,BORDER);
-        let editable=l.idle()&&!l.snapshot.attached;ui.put(path.shrink2(vec2(7.,4.)),TextEdit::singleline(&mut l.path).frame(false).text_color(TEXT).hint_text("Velg OpenRGB.exe").interactive(editable));
-        if button(ui,rect(path.right()+8.,path.top(),66.,30.),"browse-backend","Velg fil",None,false,l.idle()&&!l.snapshot.attached){if let Some(p)=live::choose_exe(){l.path=p;}}
-        if button(ui,rect(path.right()+82.,path.top(),81.,30.),"connect-backend",if l.snapshot.attached{"Koble fra"}else{"Koble til"},None,false,l.idle()&&(l.snapshot.attached||!l.path.trim().is_empty())){
-            if l.snapshot.attached{l.submit(Command::Disconnect);}else{l.connect();}
+        let setup=rect(r.left(),r.top(),r.width(),142.);panel(ui.painter(),setup);
+        let ready=l.snapshot.attached&&l.snapshot.devices.iter().any(|d|d.state==rustrgb::DeviceState::Connected);
+        text(ui.painter(),setup.left()+16.,setup.top()+12.,if ready{"Enheter funnet"}else{"Koble til RGB-enhetene"},17.,TEXT);
+        let caption=if !l.available(){"En annen instans kan allerede kontrollere RGB."}else if l.snapshot.attached{"OpenRGB er tilkoblet. Søk er skrivebeskyttet."}else{"Bruk eksisterende OpenRGB. Ingen lys endres under søk."};
+        text(ui.painter(),setup.left()+16.,setup.top()+45.,caption,12.,MUTED);
+        let cta=rect(setup.right()-171.,setup.top()+12.,155.,32.);
+        if button(ui,cta,"connect-scan",if l.snapshot.attached{"Søk på nytt"}else{"Koble til og søk"},Some(Icon::Reset),true,l.idle()){
+            l.connect_and_scan();
         }
-        if button(ui,rect(setup.right()-78.,path.top(),62.,30.),"manual-scan","Søk",Some(Icon::Reset),true,l.idle()){l.submit(Command::Scan);}
-        text(ui.painter(),r.left()+2.,setup.bottom()+11.,l.scan_age(),12.,QUIET);
+        let path=rect(setup.left()+16.,setup.top()+64.,setup.width()-122.,29.);
+        fill(ui.painter(),path,6,SOFT);stroke(ui.painter(),path,6,BORDER);
+        let editable=l.idle()&&!l.snapshot.attached;
+        if l.snapshot.attached{let value=l.snapshot.backend_path.as_ref().map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||"Bekreftet lokal OpenRGB".to_owned());let clip=ui.painter().with_clip_rect(path.shrink(4.));text(&clip,path.left()+7.,path.top()+6.,&value,12.,MUTED);ui.interact(path,ui.id().with("verified-backend-path"),Sense::hover()).on_hover_text(value);}else{ui.put(path.shrink2(vec2(7.,4.)),TextEdit::singleline(&mut l.path).frame(false).text_color(TEXT).hint_text("Finn OpenRGB automatisk / velg fil").interactive(editable));}
+        if button(ui,rect(path.right()+8.,path.top(),82.,29.),"browse-backend",if l.snapshot.attached{"Koble fra"}else{"Velg fil"},None,false,l.idle()){
+            if l.snapshot.attached{l.submit(Command::Disconnect);}else if let Some(p)=live::choose_exe(){l.path=p;}
+        }
+        let step_text=if ready{"2. Velg en enhet nedenfor.  3. Velg farge og bekreft Bruk."}else{"1. Koble til og søk.  2. Velg en enhet.  3. Bekreft Bruk."};
+        text(ui.painter(),setup.left()+16.,setup.top()+106.,step_text,12.,if ready{TEXT}else{QUIET});
+        text(ui.painter(),r.left()+2.,setup.bottom()+8.,l.scan_age(),12.,QUIET);
         for i in 1..=3{
-            let q=rect(r.left(),setup.bottom()+34.+(i-1)as f32*78.,r.width(),68.);panel(ui.painter(),q);
+            let q=rect(r.left(),setup.bottom()+29.+(i-1)as f32*71.,r.width(),64.);panel(ui.painter(),q);
             let d=&l.snapshot.devices[i-1];
             let ic=rect(q.left()+12.,q.top()+14.,37.,37.);fill(ui.painter(),ic,8,SOFT);icon(ui.painter(),ic.center(),DEVICES[i].2,ACCENT,20.);
             text(ui.painter(),q.left()+61.,q.top()+10.,DEVICES[i].0,15.,TEXT);
@@ -425,7 +442,7 @@ impl Studio {
             let detail=match (d.zones,d.leds){(Some((a,b)),Some(n))=>format!("{a}/{b} soner · {n} logiske LED · {}",d.detail),_=>d.detail.clone()};
             let p=ui.painter().with_clip_rect(rect(q.left()+61.,q.top()+47.,q.width()-160.,18.));
             text(&p,q.left()+61.,q.top()+47.,detail,10.8,QUIET);
-            if button(ui,rect(q.right()-88.,q.center().y-15.,75.,30.),("live-target",i),"Utkast",None,false,true){chosen=Some(i);}
+            if button(ui,rect(q.right()-88.,q.center().y-15.,75.,30.),("live-target",i),"Velg",None,false,true){chosen=Some(i);}
         }
         if let Some(i)=chosen{self.choose_target(i);self.tab=Tab::Lighting;}
     }
@@ -511,7 +528,7 @@ impl Studio {
                 if a.hovered()&&supported{fill(ui.painter(),r,6,SOFT);}
                 icon(ui.painter(),pos2(r.left()+15.,r.center().y),Icon::Sun,if supported{ACCENT}else{QUIET},17.);
                 text(ui.painter(),r.left()+33.,r.top()+3.,"Screen Ambience",13.,if supported{TEXT}else{QUIET});
-                text(ui.painter(),r.left()+33.,r.top()+20.,if supported{"Primærskjerm · én farge"}else{"Kun MSI / HyperX / Begge USB"},11.,QUIET);
+                text(ui.painter(),r.left()+33.,r.top()+20.,if supported{"En farge eller romlig LED-kart"}else{"Kun MSI / HyperX / Begge USB"},11.,QUIET);
                 if supported&&pressed(ui,&a){choose_screen=true;}
                 let (r,_)=ui.allocate_exact_size(vec2(310.,39.),Sense::hover());
                 let a=response(ui,r,"album-ambience-preset","Album Ambience",self.draft.effect==Effect::Album,supported);
@@ -569,9 +586,9 @@ impl Studio {
         let plan=self.live.as_ref().and_then(|l|if album{self.album_layout.plan(p.target,&l.snapshot)}else if spatial{self.layout.plan(p.target,&l.snapshot)}else{None});
         let (label,status,stop_enabled,apply_enabled,apply_label)=if let Some(l)=&self.live{
             let apply=if album{plan.as_ref().is_some_and(|p2|l.can_apply_album(p,p2))}else if spatial{plan.as_ref().is_some_and(|p2|l.can_apply_spatial(p,p2))}else{l.can_apply(p)};
-            let label=if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider..."}else if l.snapshot.album_ambience_active{if l.snapshot.album_waiting{"Venter pa nytt cover - lysutgang pauset"}else if l.snapshot.album_palette.is_some(){"Albumpalett aktiv - Stopp avslutter"}else{"Venter pa albumpalett - Stopp avslutter"}}else if l.snapshot.spatial_active{"Romlig skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv – annet mål"}else if l.snapshot.screen_ambience_active{"Skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.active{"Effekt sendes – utkast vises"}else{"Utkast – LIVE"};
-            let detail=if l.snapshot.album_ambience_active{format!("Spotify lokalt - maks {} Hz - {}",l.snapshot.spatial_rate_cap,l.feedback)}else if l.snapshot.spatial_active{format!("Primærskjerm · maks {} Hz · {}",l.snapshot.spatial_rate_cap,l.snapshot.spatial_sent_fps.map_or("ingen målt sendetakt ennå".into(),|n|format!("sendt ca. {n:.1} FPS")))}else if spatial&&plan.is_none()&&!l.snapshot.busy&&!l.snapshot.active{"Søk etter USB-enheter, kartlegg LED-er og bekreft hvert kart.".into()}else{l.feedback.clone()};
-            (label,detail,l.available()&&!l.closing&&(l.snapshot.active||l.snapshot.busy||l.snapshot.screen_ambience_active||l.snapshot.spatial_active),apply,"Bruk")
+            let label=if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider..."}else if l.snapshot.album_ambience_active{if l.snapshot.album_waiting{"Venter pa nytt cover - lysutgang pauset"}else if l.snapshot.album_palette.is_some(){"Albumpalett aktiv - Stopp avslutter"}else{"Venter pa albumpalett - Stopp avslutter"}}else if l.snapshot.screen_waiting_black{"Venter på skjermbilde - lysutgang pauset"}else if l.snapshot.spatial_active{"Romlig skjermlesing aktiv - Stopp avslutter"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv – annet mål"}else if l.snapshot.screen_ambience_active{if l.snapshot.screen_ambience_last_rgb.is_some(){"Skjermlesing aktiv - Stopp avslutter"}else{"Skjermlesing startet - venter på første farge"}}else if l.snapshot.active{"Effekt sendes – utkast vises"}else if l.snapshot.last_error.is_some(){"Stoppet - se feilmelding"}else if !l.available(){"Ikke tilgjengelig"}else if !l.snapshot.attached&&matches!(p.target,0|1|3|4){"Ikke tilkoblet"}else if apply{"Klar til Bruk"}else{"Bruk er ikke klar"};
+            let runtime_feedback=l.snapshot.last_error.as_deref().unwrap_or(&l.feedback);let detail=if l.snapshot.screen_waiting_black{"Venter på nytt bilde (opptil 2 s); ingen nye farger sendes.".to_owned()}else if l.snapshot.album_ambience_active{format!("Spotify lokalt - maks {} Hz - {}",l.snapshot.spatial_rate_cap,l.feedback)}else if l.snapshot.spatial_active{format!("Primærskjerm · maks {} Hz · {}",l.snapshot.spatial_rate_cap,l.snapshot.spatial_sent_fps.map_or("ingen målt sendetakt ennå".into(),|n|format!("sendt ca. {n:.1} FPS")))}else if l.snapshot.screen_ambience_active{format!("{} oppdateringer sendt - {}",l.snapshot.screen_frames_sent,runtime_feedback)}else if !apply&&!l.snapshot.active{let reason=if spatial&&plan.is_none(){Some("Velg LED-kart og bekreft kartet for hvert USB-mal.".to_owned())}else{l.apply_block_reason(p,plan.as_ref())};match reason{Some(reason) if reason!=runtime_feedback=>format!("{} | {}",runtime_feedback,reason),_=>runtime_feedback.to_owned()}}else{runtime_feedback.to_owned()};
+            (label,detail,l.available()&&!l.closing&&(l.snapshot.active||l.snapshot.busy||l.snapshot.screen_ambience_active||l.snapshot.spatial_active||l.snapshot.album_ambience_active),apply,"Bruk")
         }else{(if self.active&&matches!(self.draft.effect,Effect::Ambience|Effect::Album){"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,!matches!(self.draft.effect,Effect::Ambience|Effect::Album)||screen_supported(self.target),"Forhåndsvis")};
         text(ui.painter(),x+41.,y,label,12.5,TEXT);
         let sr=rect(x+41.,y+17.,r.width()-290.,18.);
@@ -579,9 +596,9 @@ impl Studio {
         ui.interact(sr,ui.id().with("full-status"),Sense::hover()).on_hover_text(status);
         let stop=rect(r.right()-218.,r.top()+9.,80.,32.);let apply=rect(r.right()-130.,r.top()+9.,110.,32.);
         let a=button(ui,stop,"stop","Stopp",Some(Icon::Stop),false,stop_enabled);
-        let b=button(ui,apply,"apply",apply_label,Some(Icon::Play),true,apply_enabled);
+        let needs_setup=self.live.as_ref().is_some_and(|l|l.available()&&!l.snapshot.busy&&!l.closing&&!apply_enabled&&(!l.snapshot.attached&&matches!(p.target,0|1|3|4)||l.snapshot.last_scan.is_none()||!l.snapshot.target_capabilities(p.target).0));let b=button(ui,apply,"apply",if needs_setup{"Enheter"}else{apply_label},Some(if needs_setup{Icon::Grid}else{Icon::Play}),true,apply_enabled||needs_setup);
         if a{if let Some(l)=self.live.as_mut(){l.stop();}else{self.active=false;self.status="Visuell demo stoppet".into();}}
-        if b{
+        if b&&needs_setup{self.tab=Tab::Devices;}else if b{
             if let Some(l)=self.live.as_mut(){if album{if let Some(plan)=plan{l.ask_album_apply(p,plan);}}else if spatial{if let Some(plan)=plan{l.ask_spatial_apply(p,plan);}}else{l.ask_apply(p);}}
             else{self.active=true;self.started=Instant::now();self.status=if self.draft.effect==Effect::Album{"Syntetisk albumpalett - ingen medielesing".into()}else if self.draft.effect==Effect::Ambience{"Eksempelfarger – ingen skjermlesing".into()}else{"Kun skjermvisning – ingen enhetskommando".into()};}
         }
@@ -609,7 +626,7 @@ impl Studio {
                 }
             }else if p.effect==4{
                 ui.label(RichText::new("Bruk starter lokal skjermlesing av primærskjermen.").strong());
-                ui.label("Ingen bilder lagres eller sendes. Stopp stanser skjermlesing og videre sending.");
+                ui.label("Ingen bilder lagres eller sendes. Stopp stanser skjermlesing og videre sending."); ui.label("Hvis spill i fullskjerm blir svart, bruk kantløs/vindusmodus på primærskjermen og bekreft Bruk igjen. Skjermbytte kan kreve nytt søk.");
                 if let Some(plan)=&spatial{
                     ui.label(format!("Romlig Screen Ambience · ønsket {} FPS · sikker grense {} FPS",plan.fps,l.snapshot.spatial_rate_cap));
                     for device in &plan.devices{
@@ -636,7 +653,7 @@ impl Studio {
 impl eframe::App for Studio {
     fn update(&mut self,ctx:&Context,_:&mut eframe::Frame){
         if let Some(l)=self.live.as_mut(){
-            l.poll();
+            l.poll();if !l.available(){ctx.send_viewport_cmd(ViewportCommand::Title(if l.already_running{"RustRGB Studio - Ekstra vindu".into()}else{"RustRGB Studio - Ikke tilgjengelig".into()}));}
             if ctx.input(|i|i.viewport().close_requested())&&!l.close_ready{ctx.send_viewport_cmd(ViewportCommand::CancelClose);l.begin_close();}
             if l.closing&&l.close_ready{ctx.send_viewport_cmd(ViewportCommand::Close);}
             if l.snapshot.busy||l.snapshot.active||l.snapshot.screen_ambience_active||l.closing{ctx.request_repaint_after(std::time::Duration::from_millis(100));}
@@ -654,7 +671,7 @@ impl eframe::App for Studio {
             match self.tab{Tab::Lighting=>self.lighting(ui,body),Tab::Devices=>self.device_view(ui,body),Tab::Profiles=>self.profile_view(ui,body),Tab::Settings=>self.settings_view(ui,body)}
             self.footer(ui,foot);self.profile_dropdown(ui,header);
         });
-        self.preset_modal(ctx);if self.draft.effect==Effect::Album{self.album_layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}else{self.layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}self.apply_modal(ctx);
+        if self.live.as_ref().is_some_and(|l|l.already_running){let dialog=Modal::new(Id::new("duplicate-studio")).show(ctx,|ui|{ui.set_width(330.);ui.heading("RustRGB er allerede åpent");ui.label("Bruk vinduet som allerede styrer enhetene. Dette ekstra vinduet har ingen tilkobling og vil lukkes.");ui.add_space(8.);ui.button("Lukk dette vinduet").clicked()});if dialog.inner||dialog.should_close(){ctx.send_viewport_cmd(ViewportCommand::Close);}} self.preset_modal(ctx);if self.draft.effect==Effect::Album{self.album_layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}else{self.layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}self.apply_modal(ctx);
         if self.live.is_none()&&self.active&&!self.reduced_motion&&self.draft.effect!=Effect::Solid{ctx.request_repaint_after(std::time::Duration::from_millis(50));}
         // Explicit QA option captures only this application's own rendered framebuffer.
         // Default mode has no filesystem writes; no desktop or other window is captured.
@@ -687,7 +704,7 @@ fn main()->eframe::Result<()>{
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0,"StudioRegular".into());
         fonts.families.insert(FontFamily::Name("StudioSemibold".into()),vec!["StudioSemibold".into(),"StudioRegular".into()]);
         cc.egui_ctx.set_fonts(fonts);
-        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.live=Some(Live::new());}if album_preview{studio.choose_target(4);studio.select_album_ambience();}else if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if album_preview{"RustRGB-Studio-album-preview.png"}else if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
+        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.draft.effect=Effect::Solid;studio.live=Some(Live::new());}if album_preview{studio.choose_target(4);studio.select_album_ambience();}else if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if album_preview{"RustRGB-Studio-album-preview.png"}else if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
     }))
 }
 #[cfg(test)]
@@ -710,6 +727,20 @@ mod tests{
         s.choose_target(3);assert!(!s.select_album_ambience());assert!(!s.active);
         s.choose_target(0);assert!(!s.select_album_ambience());assert!(s.live.is_none());
     }
+    #[test]fn guided_setup_and_uniform_preview_render_without_controller(){
+        let mut s=Studio::default();s.live=Some(Live::mock_for_preview());s.tab=Tab::Devices;
+        assert!(!s.live.as_ref().unwrap().available());
+        let ctx=Context::default();let mut fonts=FontDefinitions::default();let aliases=fonts.families[&FontFamily::Proportional].clone();fonts.families.insert(FontFamily::Name("StudioSemibold".into()),aliases);ctx.set_fonts(fonts);
+        let _=ctx.run(RawInput{screen_rect:Some(rect(0.,0.,900.,680.)),..RawInput::default()},|ctx|{CentralPanel::default().show(ctx,|ui|{
+            s.header(ui,rect(225.,70.,648.,77.));s.live_devices(ui,rect(225.,154.,648.,414.));
+        });});
+        s.choose_target(1);assert!(s.select_screen_ambience());assert!(!s.layout.spatial);
+        let _=ctx.run(RawInput{screen_rect:Some(rect(0.,0.,900.,680.)),..RawInput::default()},|ctx|{CentralPanel::default().show(ctx,|ui|{
+            s.ambience_editor(ui,rect(225.,154.,648.,414.));s.footer(ui,rect(194.,628.,706.,52.));
+        });});
+        assert!(!s.active);assert!(!s.live.as_ref().unwrap().available());
+    }
+    #[test]fn first_run_screen_uses_uniform_until_calibrated(){assert!(!initial_screen_spatial(true,false));assert!(initial_screen_spatial(true,true));assert!(initial_screen_spatial(false,false));}
     #[test]fn preview_guard(){let mut a=Studio::default();a.choose_target(1);a.draft.effect=Effect::Rainbow;a.choose_target(3);assert!(a.draft.effect==Effect::Solid);a.choose_target(0);assert!(a.draft.effect==Effect::Solid);assert!(!a.active);}
     #[test]fn real_pointer_changes_hsv_and_slider(){
         let ctx=Context::default();let mut sat=0.1;let mut val=0.9;let mut level=0.2;
