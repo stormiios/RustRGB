@@ -9,6 +9,16 @@ mod backend;
 mod controller;
 mod govee;
 mod sdk;
+#[cfg(feature = "native-engine")]
+pub mod native;
+#[cfg(feature = "native-engine")]
+mod native_transport;
+#[cfg(feature = "native-engine")]
+mod native_msi;
+#[cfg(feature = "native-engine")]
+mod native_hyperx;
+#[cfg(feature = "native-engine")]
+mod native_govee;
 pub use album_color::{ALBUM_BRIGHTNESS_CAP, Palette};
 pub use controller::*;
 // Public spatial DTOs are draft data, never device authorization. Exact fresh SDK geometry
@@ -609,3 +619,4 @@ fn ambience_preset_only_valid_on_usb_targets_and_group() {
     .unwrap();
     assert!(group.selected(0) && group.selected(1) && !group.selected(2));
 }
+

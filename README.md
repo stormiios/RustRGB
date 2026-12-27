@@ -3,6 +3,9 @@ Native Windows RGB control, written in Rust. **Early public preview (0.1.0)**, n
 
 RustRGB Studio uses egui/eframe (Glow and AccessKit) and an asynchronous hardware core. No Electron or WebView. It provides color editing, presets, editable draft profiles, explicit read-only device scanning, and guarded explicit Apply/Stop actions.
 
+## Native engine demo
+An optional, inert native-engine preview is available without OpenRGB. It does not yet control any physical hardware. The separate existing live mode still uses OpenRGB for USB. See [Native engine preview](NATIVE-ENGINE.md) for the build flag, protocol scope and validation gates.
+
 ## Supported scope
 - MSI Mystic Light MS_7D99 (B760M Gaming Plus) and HyperX Alloy Origins Core: uniform color and supported USB effects through a separate official OpenRGB portable backend.
 - A separately authorized Govee H6047 desk light: LAN static RGB/brightness only; no discovery-based authorization.

@@ -49,7 +49,7 @@ enum Icon{Logo,Sun,Grid,Folder,Settings,Chip,Keyboard,Lamp,Chevron,Plus,Check,Pl
 struct Studio {
     tab:Tab,target:usize,draft:Draft,hex:String,profile:usize,profiles:Vec<Profile>,
     profile_name:String,profile_menu:bool,preset_open:bool,profile_page:usize,live:Option<Live>,active:bool,started:Instant,reduced_motion:bool,
-    status:String,capture_frame:Option<u8>,capture_name:&'static str,layout:LayoutDraft,album_layout:LayoutDraft,
+    status:String,capture_frame:Option<u8>,capture_name:&'static str,layout:LayoutDraft,album_layout:LayoutDraft,native_preview:bool,
 }
 impl Default for Studio{
     fn default()->Self{
@@ -61,7 +61,7 @@ impl Default for Studio{
                 Profile{name:"Amber".into(),draft:Draft::new(0.085,0.63,0.98),target:None},
                 Profile{name:"Midnatt".into(),draft:Draft::new(0.65,0.68,0.72),target:None},
             ],profile_name:String::new(),profile_menu:false,preset_open:false,profile_page:0,live:None,active:false,started:Instant::now(),
-            reduced_motion:false,status:"Klar til å forhåndsvise et utkast".into(),capture_frame:None,capture_name:"RustRGB-Studio-actual-preview.png",layout:LayoutDraft::default(),album_layout:LayoutDraft::default(),}
+            reduced_motion:false,status:"Klar til å forhåndsvise et utkast".into(),capture_frame:None,capture_name:"RustRGB-Studio-actual-preview.png",layout:LayoutDraft::default(),album_layout:LayoutDraft::default(),native_preview:false,}
     }
 }
 // Conventional display/sRGB HSV. The canvas, marker, HEX and RGB share one mapping.
@@ -252,14 +252,14 @@ impl Studio {
             if pressed(ui,&a){self.tab=tab;self.profile_menu=false;}a.on_hover_text(label);
         }
         let badge=rect(r.right()-112.,r.top()+11.,96.,26.);
-        fill(ui.painter(),badge,6,Color32::from_rgb(29,41,48));stroke(ui.painter(),badge,6,Color32::from_rgb(49,74,87));centered(ui.painter(),badge,if let Some(l)=&self.live{if l.available(){"LIVE"}else if l.already_running{"LUKK KOPI"}else{"UTILGJENGELIG"}}else{"UI PREVIEW"},10.5,ACCENT);
+        fill(ui.painter(),badge,6,Color32::from_rgb(29,41,48));stroke(ui.painter(),badge,6,Color32::from_rgb(49,74,87));centered(ui.painter(),badge,if let Some(l)=&self.live{if l.available(){"LIVE"}else if l.already_running{"LUKK KOPI"}else{"UTILGJENGELIG"}}else if self.native_preview{"NATIVE TEST"}else{"UI PREVIEW"},10.5,ACCENT);
     }
     fn sidebar(&mut self,ui:&mut Ui,r:Rect){
         fill(ui.painter(),r,0,NAV);line(ui.painter(),r.right_top(),r.right_bottom(),BORDER);
         let x=r.left()+18.;
         text(ui.painter(),x,r.top()+21.,"Enheter",20.,TEXT);
         text(ui.painter(),x,r.top()+48.,"Velg mål for utkast",12.,QUIET);
-        text(ui.painter(),x,r.top()+83.,if self.live.is_some(){"SISTE SØK"}else{"ILLUSTRATIV LISTE"},10.8,QUIET);
+        text(ui.painter(),x,r.top()+83.,if self.live.is_some(){"SISTE SØK"}else if self.native_preview{"MODELLPROFILER"}else{"ILLUSTRATIV LISTE"},10.8,QUIET);
         let count=rect(r.right()-44.,r.top()+78.,26.,22.);fill(ui.painter(),count,6,SOFT);let count_text=self.live.as_ref().map_or("3".into(),|l|l.snapshot.devices.iter().filter(|d|d.state==rustrgb::DeviceState::Connected).count().to_string());centered(ui.painter(),count,count_text,11.,MUTED);
         for (row,i) in [1usize,2,3,4,0].into_iter().enumerate(){let (name,sub,ic)=&DEVICES[i];
             let q=rect(x-5.,r.top()+105.+row as f32*55.,r.width()-26.,47.);
@@ -268,7 +268,7 @@ impl Studio {
             if sel||a.hovered(){fill(ui.painter(),q,8,if sel{SOFT}else{SURFACE});if sel{stroke(ui.painter(),q,8,BORDER);fill(ui.painter(),rect(q.left(),q.top()+8.,3.,36.),1,ACCENT);}}
             icon(ui.painter(),pos2(q.left()+22.,q.center().y),*ic,if sel{ACCENT}else{MUTED},19.);
             text(ui.painter(),q.left()+40.,q.top()+7.,name,13.,if sel{TEXT}else{MUTED});
-            let desc=self.live.as_ref().map_or_else(||sub.to_string(),|l|if i==0{"Kun godkjente mål".into()}else if i==4{"MSI + HyperX".into()}else{l.state_text(i-1).into()});text(ui.painter(),q.left()+40.,q.top()+26.,desc,12.,QUIET);
+            let desc=self.live.as_ref().map_or_else(||if self.native_preview&&matches!(i,1|2|3){"Må valideres".into()}else{sub.to_string()},|l|if i==0{"Kun godkjente mål".into()}else if i==4{"MSI + HyperX".into()}else{l.state_text(i-1).into()});text(ui.painter(),q.left()+40.,q.top()+26.,desc,12.,QUIET);
             if pressed(ui,&a){self.choose_target(i);self.tab=Tab::Lighting;}
         }
         let y=r.top()+397.;
@@ -287,11 +287,11 @@ impl Studio {
         let bottom=rect(x-3.,r.bottom()-52.,r.width()-27.,34.);
         fill(ui.painter(),bottom,7,Color32::from_rgb(25,36,44));stroke(ui.painter(),bottom,7,BORDER);
         ui.painter().circle_filled(pos2(bottom.left()+14.,bottom.center().y),3.5,ACCENT);
-        text(ui.painter(),bottom.left()+25.,bottom.top()+9.,if let Some(l)=&self.live{if l.snapshot.attached{"LOKAL KONTROLL"}else{"IKKE TILKOBLET"}}else{"LOKAL UI-PROTOTYPE"},10.5,MUTED);
+        text(ui.painter(),bottom.left()+25.,bottom.top()+9.,if let Some(l)=&self.live{if l.snapshot.attached{"LOKAL KONTROLL"}else{"IKKE TILKOBLET"}}else if self.native_preview{"NATIVE / KUN DEMO"}else{"LOKAL UI-PROTOTYPE"},10.5,MUTED);
     }
     fn header(&mut self,ui:&mut Ui,r:Rect){
         let title=match self.tab{Tab::Lighting if self.target==1&&r.width()>720.=>"MSI B760M Gaming Plus WiFi",Tab::Lighting=>DEVICES[self.target].0,Tab::Devices=>"Enheter",Tab::Profiles=>"Profiler",Tab::Settings=>"Innstillinger"};
-        text(ui.painter(),r.left(),r.top()+3.,if self.live.as_ref().is_some_and(|l|l.available()){if self.tab==Tab::Lighting{"BELYSNING  /  LIVE"}else{"STUDIO  /  LIVE"}}else if self.live.is_some(){"STUDIO  /  UTILGJENGELIG"}else if self.tab==Tab::Lighting{"BELYSNING  /  DEMO"}else{"STUDIO  /  DEMO"},10.5,QUIET);
+        text(ui.painter(),r.left(),r.top()+3.,if self.live.as_ref().is_some_and(|l|l.available()){if self.tab==Tab::Lighting{"BELYSNING  /  LIVE"}else{"STUDIO  /  LIVE"}}else if self.live.is_some(){"STUDIO  /  UTILGJENGELIG"}else if self.native_preview{"NATIVE  /  DEMO"}else if self.tab==Tab::Lighting{"BELYSNING  /  DEMO"}else{"STUDIO  /  DEMO"},10.5,QUIET);
         text(ui.painter(),r.left(),r.top()+21.,title,if r.width()>720.{23.5}else{22.},TEXT);
         let q=rect(r.right()-137.,r.top()+21.,137.,32.);
         let name=self.profiles[self.profile].name.clone();
@@ -446,7 +446,31 @@ impl Studio {
         }
         if let Some(i)=chosen{self.choose_target(i);self.tab=Tab::Lighting;}
     }
+    fn native_devices(&mut self,ui:&mut Ui,r:Rect){
+        let setup=rect(r.left(),r.top(),r.width(),112.);panel(ui.painter(),setup);
+        text(ui.painter(),setup.left()+18.,setup.top()+13.,"RustRGB Native",19.,TEXT);
+        text(ui.painter(),setup.left()+18.,setup.top()+42.,"Egen motor - ingen OpenRGB brukt i denne demoen.",12.5,MUTED);
+        text(ui.painter(),setup.left()+18.,setup.top()+72.,"Modellprofiler er illustrerende. Fysisk kontroll er ikke verifisert.",12.,QUIET);
+        let badge=rect(setup.right()-143.,setup.top()+15.,125.,30.);fill(ui.painter(),badge,7,SOFT);stroke(ui.painter(),badge,7,BORDER);centered(ui.painter(),badge,"KUN DEMO",11.5,ACCENT);
+        let mut chosen=None;
+        #[cfg(feature="native-engine")]
+        let inventory=rustrgb::native::native_inventory();
+        for i in 1..=3{
+            let q=rect(r.left(),setup.bottom()+15.+(i-1)as f32*88.,r.width(),78.);panel(ui.painter(),q);
+            let ic=rect(q.left()+13.,q.top()+16.,43.,43.);fill(ui.painter(),ic,8,SOFT);icon(ui.painter(),ic.center(),DEVICES[i].2,ACCENT,22.);
+            text(ui.painter(),q.left()+68.,q.top()+12.,DEVICES[i].0,15.,TEXT);
+            text(ui.painter(),q.left()+68.,q.top()+35.,DEVICES[i].1,12.,MUTED);
+            #[cfg(feature="native-engine")]
+            let status=if inventory[i-1].physical_verified{"Protokoll verifisert".to_owned()}else{format!("Modellprofil: {} logiske LED - ikke verifisert",inventory[i-1].leds)};
+            #[cfg(not(feature="native-engine"))]
+            let status="Native-motor ikke inkludert";
+            let clip=ui.painter().with_clip_rect(rect(q.left()+68.,q.top()+55.,q.width()-198.,17.));text(&clip,q.left()+68.,q.top()+55.,status,11.5,QUIET);
+            if button(ui,rect(q.right()-115.,q.center().y-16.,102.,32.),("native-demo-target",i),"Se demo",None,false,true){chosen=Some(i);}
+        }
+        if let Some(i)=chosen{self.choose_target(i);self.tab=Tab::Lighting;}
+    }
     fn device_view(&mut self,ui:&mut Ui,r:Rect){
+        if self.native_preview{self.native_devices(ui,r);return;}
         if self.live.is_some(){self.live_devices(ui,r);return;}
         let p=ui.painter();text(p,r.left(),r.top(),"Velg mål for et lokalt utkast.",14.,MUTED);
         for i in 1..=3{
@@ -567,8 +591,8 @@ impl Studio {
         let b=rect(r.left(),q.bottom()+14.,r.width(),170.);panel(ui.painter(),b);
         text(ui.painter(),b.left()+20.,b.top()+17.,"Om RustRGB Studio",19.,TEXT);
         text(ui.painter(),b.left()+20.,b.top()+53.,"Native Rust · egui · Glow",13.5,MUTED);
-        text(ui.painter(),b.left()+20.,b.top()+81.,if self.live.is_some(){"Ingen Electron eller WebView. Bruk krever bekreftelse og ny kontroll."}else{"Ingen Electron, WebView, backend, filprofil eller maskinvaretilgang."},12.5,MUTED);
-        text(ui.painter(),b.left()+20.,b.top()+110.,if self.live.is_some(){"Kildekode: MIT. Ekstern OpenRGB må startes manuelt."}else{"Kildekode: MIT. Dette er en interaktiv designprototype."},12.5,QUIET);
+        text(ui.painter(),b.left()+20.,b.top()+81.,if self.live.is_some(){"Ingen Electron eller WebView. Bruk krever bekreftelse og ny kontroll."}else if self.native_preview{"Ingen ekstern RGB-motor, nettverk eller maskinvaretilgang i native-demo."}else{"Ingen Electron, WebView, backend, filprofil eller maskinvaretilgang."},12.5,MUTED);
+        text(ui.painter(),b.left()+20.,b.top()+110.,if self.live.is_some(){"Kildekode: MIT. Ekstern OpenRGB må startes manuelt."}else if self.native_preview{"Fysiske enheter forblir låst frem til verifisert driver og eksplisitt Bruk."}else{"Kildekode: MIT. Dette er en interaktiv designprototype."},12.5,QUIET);
     }
     fn footer(&mut self,ui:&mut Ui,r:Rect){
         fill(ui.painter(),r,0,Color32::from_rgb(25,34,43));line(ui.painter(),r.left_top(),r.right_top(),BORDER);
@@ -589,7 +613,7 @@ impl Studio {
             let label=if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider..."}else if l.snapshot.album_ambience_active{if l.snapshot.album_waiting{"Venter pa nytt cover - lysutgang pauset"}else if l.snapshot.album_palette.is_some(){"Albumpalett aktiv - Stopp avslutter"}else{"Venter pa albumpalett - Stopp avslutter"}}else if l.snapshot.screen_waiting_black{"Venter på skjermbilde - lysutgang pauset"}else if l.snapshot.spatial_active{"Romlig skjermlesing aktiv - Stopp avslutter"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv – annet mål"}else if l.snapshot.screen_ambience_active{if l.snapshot.screen_ambience_last_rgb.is_some(){"Skjermlesing aktiv - Stopp avslutter"}else{"Skjermlesing startet - venter på første farge"}}else if l.snapshot.active{"Effekt sendes – utkast vises"}else if l.snapshot.last_error.is_some(){"Stoppet - se feilmelding"}else if !l.available(){"Ikke tilgjengelig"}else if !l.snapshot.attached&&matches!(p.target,0|1|3|4){"Ikke tilkoblet"}else if apply{"Klar til Bruk"}else{"Bruk er ikke klar"};
             let runtime_feedback=l.snapshot.last_error.as_deref().unwrap_or(&l.feedback);let detail=if l.snapshot.screen_waiting_black{"Venter på nytt bilde (opptil 2 s); ingen nye farger sendes.".to_owned()}else if l.snapshot.album_ambience_active{format!("Spotify lokalt - maks {} Hz - {}",l.snapshot.spatial_rate_cap,l.feedback)}else if l.snapshot.spatial_active{format!("Primærskjerm · maks {} Hz · {}",l.snapshot.spatial_rate_cap,l.snapshot.spatial_sent_fps.map_or("ingen målt sendetakt ennå".into(),|n|format!("sendt ca. {n:.1} FPS")))}else if l.snapshot.screen_ambience_active{format!("{} oppdateringer sendt - {}",l.snapshot.screen_frames_sent,runtime_feedback)}else if !apply&&!l.snapshot.active{let reason=if spatial&&plan.is_none(){Some("Velg LED-kart og bekreft kartet for hvert USB-mal.".to_owned())}else{l.apply_block_reason(p,plan.as_ref())};match reason{Some(reason) if reason!=runtime_feedback=>format!("{} | {}",runtime_feedback,reason),_=>runtime_feedback.to_owned()}}else{runtime_feedback.to_owned()};
             (label,detail,l.available()&&!l.closing&&(l.snapshot.active||l.snapshot.busy||l.snapshot.screen_ambience_active||l.snapshot.spatial_active||l.snapshot.album_ambience_active),apply,"Bruk")
-        }else{(if self.active&&matches!(self.draft.effect,Effect::Ambience|Effect::Album){"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,!matches!(self.draft.effect,Effect::Ambience|Effect::Album)||screen_supported(self.target),"Forhåndsvis")};
+        }else{(if self.native_preview&&self.active{"Native-demo aktiv - ingen lys sendt"}else if self.native_preview{"Native-demo - maskinvare låst"}else if self.active&&matches!(self.draft.effect,Effect::Ambience|Effect::Album){"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,!matches!(self.draft.effect,Effect::Ambience|Effect::Album)||screen_supported(self.target),"Forhåndsvis")};
         text(ui.painter(),x+41.,y,label,12.5,TEXT);
         let sr=rect(x+41.,y+17.,r.width()-290.,18.);
         let clip=ui.painter().with_clip_rect(sr);text(&clip,sr.left(),sr.top(),&status,12.,QUIET);
@@ -691,10 +715,12 @@ impl eframe::App for Studio {
         }
     }
 }
+fn native_demo_requested(args:&[String])->bool{args.iter().any(|a|a=="--native-preview")}
+fn real_live_requested(args:&[String])->bool{args.iter().any(|a|a=="--live")&&!args.iter().any(|a|matches!(a.as_str(),"--native-preview"|"--ambience-preview"|"--album-preview"|"--capture-preview"|"--capture-preview-final"|"--capture-ambience-preview"|"--capture-album-preview"))}
 fn main()->eframe::Result<()>{
-    let args:Vec<String>=std::env::args().collect();let compact=args.iter().any(|a|a=="--compact");let final_capture=args.iter().any(|a|a=="--capture-preview-final");let capture=final_capture||args.iter().any(|a|a=="--capture-preview"||a=="--capture-ambience-preview"||a=="--capture-album-preview");let ambience_preview=args.iter().any(|a|a=="--ambience-preview"||a=="--capture-ambience-preview");let album_preview=args.iter().any(|a|a=="--album-preview"||a=="--capture-album-preview");let live_requested=args.iter().any(|a|a=="--live")&&!capture&&!ambience_preview&&!album_preview;
-    let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"}).with_inner_size(if compact{[900.,680.]}else{[1120.,720.]}).with_min_inner_size([900.,680.]),renderer:eframe::Renderer::Glow,vsync:true,multisampling:0,depth_buffer:0,stencil_buffer:0,..Default::default()};
-    eframe::run_native(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"},opts,Box::new(move |cc|{
+    let args:Vec<String>=std::env::args().collect();let compact=args.iter().any(|a|a=="--compact");let final_capture=args.iter().any(|a|a=="--capture-preview-final");let capture=final_capture||args.iter().any(|a|a=="--capture-preview"||a=="--capture-ambience-preview"||a=="--capture-album-preview");let ambience_preview=args.iter().any(|a|a=="--ambience-preview"||a=="--capture-ambience-preview");let album_preview=args.iter().any(|a|a=="--album-preview"||a=="--capture-album-preview");let native_preview=native_demo_requested(&args);let live_requested=real_live_requested(&args);
+    let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title(if live_requested{"RustRGB Studio - LIVE"}else if native_preview{"RustRGB Studio - Native Engine Demo"}else{"RustRGB Studio - UI Preview"}).with_inner_size(if compact{[900.,680.]}else{[1120.,720.]}).with_min_inner_size([900.,680.]),renderer:eframe::Renderer::Glow,vsync:true,multisampling:0,depth_buffer:0,stencil_buffer:0,..Default::default()};
+    eframe::run_native(if live_requested{"RustRGB Studio - LIVE"}else if native_preview{"RustRGB Studio - Native Engine Demo"}else{"RustRGB Studio - UI Preview"},opts,Box::new(move |cc|{
         let mut style=(*cc.egui_ctx.style()).clone();style.visuals=Visuals::dark();style.visuals.panel_fill=SHELL;style.visuals.window_fill=SURFACE;style.visuals.override_text_color=Some(TEXT);style.visuals.extreme_bg_color=SOFT;style.visuals.selection.bg_fill=Color32::from_rgb(63,94,119);
         style.text_styles.insert(TextStyle::Body,FontId::proportional(14.));
         cc.egui_ctx.set_style(style);
@@ -704,7 +730,7 @@ fn main()->eframe::Result<()>{
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0,"StudioRegular".into());
         fonts.families.insert(FontFamily::Name("StudioSemibold".into()),vec!["StudioSemibold".into(),"StudioRegular".into()]);
         cc.egui_ctx.set_fonts(fonts);
-        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.draft.effect=Effect::Solid;studio.live=Some(Live::new());}if album_preview{studio.choose_target(4);studio.select_album_ambience();}else if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if album_preview{"RustRGB-Studio-album-preview.png"}else if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
+        let mut studio=Studio::default();if native_preview{studio.native_preview=true;studio.tab=Tab::Devices;studio.draft.effect=Effect::Solid;studio.status="Native-demo: fysisk kontroll krever validering.".into();}if live_requested{studio.tab=Tab::Devices;studio.draft.effect=Effect::Solid;studio.live=Some(Live::new());}if album_preview{studio.choose_target(4);studio.select_album_ambience();}else if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if album_preview{"RustRGB-Studio-album-preview.png"}else if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
     }))
 }
 #[cfg(test)]
@@ -739,6 +765,14 @@ mod tests{
             s.ambience_editor(ui,rect(225.,154.,648.,414.));s.footer(ui,rect(194.,628.,706.,52.));
         });});
         assert!(!s.active);assert!(!s.live.as_ref().unwrap().available());
+    }
+    #[test]fn native_preview_cannot_access_hardware(){
+        let contradictory=["--native-preview".to_owned(),"--live".to_owned()];assert!(native_demo_requested(&contradictory));assert!(!real_live_requested(&contradictory));assert!(!real_live_requested(&["--capture-album-preview".into(),"--live".into()]));let mut s=Studio::default();s.native_preview=true;s.tab=Tab::Devices;
+        assert!(s.live.is_none());s.choose_target(2);assert!(s.select_screen_ambience());assert!(s.live.is_none());
+        #[cfg(feature="native-engine")]
+        assert!(rustrgb::native::native_inventory().iter().all(|d|!d.physical_verified));
+        let ctx=Context::default();let mut fonts=FontDefinitions::default();let aliases=fonts.families[&FontFamily::Proportional].clone();fonts.families.insert(FontFamily::Name("StudioSemibold".into()),aliases);ctx.set_fonts(fonts);
+        let _=ctx.run(RawInput{screen_rect:Some(rect(0.,0.,900.,680.)),..RawInput::default()},|ctx|{CentralPanel::default().show(ctx,|ui|{s.native_devices(ui,rect(225.,154.,648.,414.));});});assert!(s.live.is_none());
     }
     #[test]fn first_run_screen_uses_uniform_until_calibrated(){assert!(!initial_screen_spatial(true,false));assert!(initial_screen_spatial(true,true));assert!(initial_screen_spatial(false,false));}
     #[test]fn preview_guard(){let mut a=Studio::default();a.choose_target(1);a.draft.effect=Effect::Rainbow;a.choose_target(3);assert!(a.draft.effect==Effect::Solid);a.choose_target(0);assert!(a.draft.effect==Effect::Solid);assert!(!a.active);}

@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+native-engine = ["windows-sys/Win32_Devices_HumanInterfaceDevice"]
+
 [dependencies]
 windows = { version = "=0.58.0", features = ["Foundation", "Media_Control", "Storage_Streams", "Win32_System_WinRT"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
@@ -16,6 +19,7 @@ strip = true
 opt-level = "s"
 lto = true
 panic = "abort"
+
 
 
 
