@@ -32,8 +32,8 @@ const DEVICES: [(&str,&str,Icon);5] = [
     ("Begge USB","MSI + HyperX",Icon::Grid)
 ];
 #[derive(Clone, Copy, PartialEq)]
-enum Effect { Solid, Breathe, Rainbow, Cycle, Ambience }
-impl Effect { fn label(self)->&'static str {match self{Self::Solid=>"Fast",Self::Breathe=>"Pust",Self::Rainbow=>"Regnbue",Self::Cycle=>"Skift",Self::Ambience=>"Screen Ambience"}} }
+enum Effect { Solid, Breathe, Rainbow, Cycle, Ambience, Album }
+impl Effect { fn label(self)->&'static str {match self{Self::Solid=>"Fast",Self::Breathe=>"Pust",Self::Rainbow=>"Regnbue",Self::Cycle=>"Skift",Self::Ambience=>"Screen Ambience",Self::Album=>"Album Ambience"}} }
 #[derive(Clone, Copy)]
 struct Draft {h:f32,s:f32,v:f32, brightness:f32,speed:f32,effect:Effect}
 impl Draft {
@@ -49,7 +49,7 @@ enum Icon{Logo,Sun,Grid,Folder,Settings,Chip,Keyboard,Lamp,Chevron,Plus,Check,Pl
 struct Studio {
     tab:Tab,target:usize,draft:Draft,hex:String,profile:usize,profiles:Vec<Profile>,
     profile_name:String,profile_menu:bool,preset_open:bool,profile_page:usize,live:Option<Live>,active:bool,started:Instant,reduced_motion:bool,
-    status:String,capture_frame:Option<u8>,capture_name:&'static str,layout:LayoutDraft,
+    status:String,capture_frame:Option<u8>,capture_name:&'static str,layout:LayoutDraft,album_layout:LayoutDraft,
 }
 impl Default for Studio{
     fn default()->Self{
@@ -61,7 +61,7 @@ impl Default for Studio{
                 Profile{name:"Amber".into(),draft:Draft::new(0.085,0.63,0.98),target:None},
                 Profile{name:"Midnatt".into(),draft:Draft::new(0.65,0.68,0.72),target:None},
             ],profile_name:String::new(),profile_menu:false,preset_open:false,profile_page:0,live:None,active:false,started:Instant::now(),
-            reduced_motion:false,status:"Klar til å forhåndsvise et utkast".into(),capture_frame:None,capture_name:"RustRGB-Studio-actual-preview.png",layout:LayoutDraft::default(),}
+            reduced_motion:false,status:"Klar til å forhåndsvise et utkast".into(),capture_frame:None,capture_name:"RustRGB-Studio-actual-preview.png",layout:LayoutDraft::default(),album_layout:LayoutDraft::default(),}
     }
 }
 // Conventional display/sRGB HSV. The canvas, marker, HEX and RGB share one mapping.
@@ -94,13 +94,13 @@ fn ui_target(core:usize)->usize{[1,2,3,0,4].get(core).copied().unwrap_or(0)}
 fn core_target(ui:usize)->usize{[3,0,1,2,4].get(ui).copied().unwrap_or(3)}
 impl Draft{
     fn core(self,target:usize)->CoreProfile{
-        let c=self.color();CoreProfile{target:core_target(target),rgb:[c.r(),c.g(),c.b()],level:(self.brightness*100.).round().clamp(1.,100.) as u8,
-            effect:match self.effect{Effect::Solid=>0,Effect::Breathe=>1,Effect::Rainbow=>2,Effect::Cycle=>3,Effect::Ambience=>4},
-            speed:if self.effect==Effect::Ambience{100}else{(25.+self.speed.clamp(0.,1.)*175.).round() as u16}}
+        let c=self.color();CoreProfile{target:core_target(target),rgb:[c.r(),c.g(),c.b()],level:(self.brightness*100.).round().clamp(1.,if self.effect==Effect::Album{70.}else{100.}) as u8,
+            effect:match self.effect{Effect::Solid=>0,Effect::Breathe=>1,Effect::Rainbow=>2,Effect::Cycle=>3,Effect::Ambience=>4,Effect::Album=>5},
+            speed:if matches!(self.effect,Effect::Ambience|Effect::Album){100}else{(25.+self.speed.clamp(0.,1.)*175.).round() as u16}}
     }
     fn from_core(p:CoreProfile)->Self{
         let (h,s,v)=rgb_hsv(Color32::from_rgb(p.rgb[0],p.rgb[1],p.rgb[2]));
-        Self{h,s,v,brightness:p.level as f32/100.,speed:(p.speed as f32-25.)/175.,effect:match p.effect{1=>Effect::Breathe,2=>Effect::Rainbow,3=>Effect::Cycle,4=>Effect::Ambience,_=>Effect::Solid}}
+        Self{h,s,v,brightness:p.level as f32/100.,speed:(p.speed as f32-25.)/175.,effect:match p.effect{1=>Effect::Breathe,2=>Effect::Rainbow,3=>Effect::Cycle,4=>Effect::Ambience,5=>Effect::Album,_=>Effect::Solid}}
     }
 }
 fn hex(c:Color32)->String{format!("{:02X}{:02X}{:02X}",c.r(),c.g(),c.b())}
@@ -206,9 +206,9 @@ fn saturation(ui:&mut Ui,r:Rect,h:f32,s:&mut f32,v:&mut f32)->bool{
 }
 impl Studio {
     fn edit(&mut self){self.hex=hex(self.draft.color());self.status="Utkast endret · ikke sendt til maskinvare".into();}
-    fn choose_target(&mut self,i:usize){self.target=i;self.layout.choose_target(core_target(i));self.active=false;if (self.target==0||self.target==3)&&self.draft.effect!=Effect::Ambience{self.draft.effect=Effect::Solid;}self.status=format!("Utkast for {}",DEVICES[i].0);}
-    fn load_profile(&mut self,i:usize){self.profile=i;self.draft=self.profiles[i].draft;if let Some(target)=self.profiles[i].target{self.target=target;}self.layout.choose_target(core_target(self.target));if (self.target==0||self.target==3)&&self.draft.effect!=Effect::Ambience{self.draft.effect=Effect::Solid;}self.edit();self.profile_menu=false;self.active=false;self.status=format!("Profilutkast «{}» valgt",self.profiles[i].name);}
-    fn preview_color(&self)->Color32{
+    fn choose_target(&mut self,i:usize){self.target=i;self.layout.choose_target(core_target(i));self.album_layout.choose_target(core_target(i));self.active=false;if (self.target==0||self.target==3)&&!matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.draft.effect=Effect::Solid;}self.status=format!("Utkast for {}",DEVICES[i].0);}
+    fn load_profile(&mut self,i:usize){self.profile=i;self.draft=self.profiles[i].draft;if let Some(target)=self.profiles[i].target{self.target=target;}self.layout.choose_target(core_target(self.target));self.album_layout.choose_target(core_target(self.target));if (self.target==0||self.target==3)&&!matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.draft.effect=Effect::Solid;}self.edit();self.profile_menu=false;self.active=false;self.status=format!("Profilutkast «{}» valgt",self.profiles[i].name);}
+    fn preview_color(&self)->Color32{ if self.draft.effect==Effect::Album{let t=if self.active&&self.live.is_none()&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.}; return layout_ui::album_color(0.5,0.5,t,None);}
         if self.draft.effect==Effect::Ambience{
             let t=if self.active&&self.live.is_none()&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.};
             let [r,g,b]=rustrgb::scale(synthetic_screen(t).to_array()[..3].try_into().unwrap(),self.draft.brightness);
@@ -220,6 +220,13 @@ impl Studio {
     fn select_screen_ambience(&mut self)->bool{
         if !screen_supported(self.target){self.status="Skjermstyring støttes foreløpig bare på USB-enheter.".into();return false;}
         match rustrgb::builtin_profile(20,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.layout.spatial=true;self.layout.choose_target(core_target(self.target));self.active=false;self.preset_open=false;self.status="Screen Ambience valgt som utkast · ingen skjermlesing".into();true},Err(e)=>{self.status=e.to_string();false}}
+    }
+    fn select_album_ambience(&mut self)->bool{
+        if !screen_supported(self.target){self.status="Album Ambience: kun MSI / HyperX / Begge USB.".into();return false;}
+        match rustrgb::builtin_profile(21,core_target(self.target)){Ok(p)=>{
+            self.draft=Draft::from_core(p);self.album_layout.spatial=true;self.album_layout.choose_target(core_target(self.target));
+            self.active=false;self.preset_open=false;self.status="Album Ambience valgt - ingen medielesing".into();true
+        },Err(e)=>{self.status=e.to_string();false}}
     }
     fn supports_animation(&self)->bool{
         if self.target==0||self.target==3{return false;}
@@ -312,12 +319,14 @@ impl Studio {
     fn ambience_editor(&mut self,ui:&mut Ui,r:Rect){
         let phase=if self.live.is_none()&&self.active&&!self.reduced_motion{self.started.elapsed().as_secs_f32()}else{0.};
         let snapshot=self.live.as_ref().map(|l|&l.snapshot);
-        if self.layout.editor(ui,r,core_target(self.target),snapshot,&mut self.draft.brightness,phase,&mut self.preset_open){
+        let album=self.draft.effect==Effect::Album;
+        let layout=if album{&mut self.album_layout}else{&mut self.layout};
+        if layout.editor_mode(ui,r,core_target(self.target),snapshot,&mut self.draft.brightness,phase,&mut self.preset_open,album){
             self.status="Oppsett endret – kun utkast, ingen skjermlesing startet".into();
         }
     }
     fn lighting(&mut self,ui:&mut Ui,r:Rect){
-        if self.draft.effect==Effect::Ambience{self.ambience_editor(ui,r);return;}
+        if matches!(self.draft.effect,Effect::Ambience|Effect::Album){self.ambience_editor(ui,r);return;}
         let gap=18.;let effect_h=108.;
         let card=rect(r.center().x-r.width().min(775.)/2.,r.top(),r.width().min(775.),(r.height()-effect_h-gap).min(325.));
         let control=rect(card.left(),card.bottom()+gap,card.width(),effect_h);
@@ -468,7 +477,7 @@ impl Studio {
         text(ui.painter(),q.left()+17.,q.top()+13.,"Nytt profilutkast",16.,TEXT);text(ui.painter(),q.left()+17.,q.top()+36.,if is_live{"Lagrer et nytt navn lokalt, uten lyskommando."}else{"Lagrer bare i demominnet."},12.,MUTED);
         let f=rect(q.left()+17.,q.top()+61.,q.width()-151.,31.);fill(ui.painter(),f,6,SOFT);stroke(ui.painter(),f,6,BORDER);
         ui.put(f.shrink2(vec2(8.,4.)),TextEdit::singleline(&mut self.profile_name).text_color(TEXT).frame(false).hint_text("Navn på profil").char_limit(32));
-        let enabled=!self.profile_name.trim().is_empty()&&(self.draft.effect!=Effect::Ambience||screen_supported(self.target))&&if is_live{self.live.as_ref().is_some_and(|l|l.idle())}else{self.profiles.len()<32};
+        let enabled=!self.profile_name.trim().is_empty()&&(!matches!(self.draft.effect,Effect::Ambience|Effect::Album)||screen_supported(self.target))&&if is_live{self.live.as_ref().is_some_and(|l|l.idle())}else{self.profiles.len()<32};
         if button(ui,rect(q.right()-122.,q.top()+61.,105.,31.),"save-profile","Lagre ny",Some(Icon::Plus),true,enabled){
             let name=self.profile_name.trim().to_owned();
             if is_live{
@@ -489,13 +498,13 @@ impl Studio {
     }
     fn preset_modal(&mut self,ctx:&Context){
         if !self.preset_open{return;}
-        let mut choice=None;let mut choose_screen=false;
+        let mut choice=None;let mut choose_screen=false;let mut choose_album=false;
         let can_animate=self.supports_animation();
         let modal=Modal::new(Id::new("preset-picker")).show(ctx,|ui|{
             ui.set_width(330.);ui.heading("Forhåndsinnstillinger");ui.label("Velg fargeutkast. Ingen enheter styres.");
             ui.add_space(8.);
             ScrollArea::vertical().max_height(340.).show(ui,|ui|{
-                ui.label(RichText::new("SKJERM").size(11.).color(QUIET));
+                ui.label(RichText::new("AMBIENCE").size(11.).color(QUIET));
                 let supported=screen_supported(self.target);
                 let (r,_)=ui.allocate_exact_size(vec2(310.,39.),Sense::hover());
                 let a=response(ui,r,"screen-ambience-preset","Screen Ambience",self.draft.effect==Effect::Ambience,supported);
@@ -504,8 +513,15 @@ impl Studio {
                 text(ui.painter(),r.left()+33.,r.top()+3.,"Screen Ambience",13.,if supported{TEXT}else{QUIET});
                 text(ui.painter(),r.left()+33.,r.top()+20.,if supported{"Primærskjerm · én farge"}else{"Kun MSI / HyperX / Begge USB"},11.,QUIET);
                 if supported&&pressed(ui,&a){choose_screen=true;}
+                let (r,_)=ui.allocate_exact_size(vec2(310.,39.),Sense::hover());
+                let a=response(ui,r,"album-ambience-preset","Album Ambience",self.draft.effect==Effect::Album,supported);
+                if a.hovered()&&supported{fill(ui.painter(),r,6,SOFT);}
+                ui.painter().circle_filled(pos2(r.left()+15.,r.center().y),8.,Color32::from_rgb(192,121,188));
+                text(ui.painter(),r.left()+33.,r.top()+3.,"Album Ambience",13.,if supported{TEXT}else{QUIET});
+                text(ui.painter(),r.left()+33.,r.top()+20.,if supported{"Spotify - lokal coverpalett"}else{"Kun MSI / HyperX / Begge USB"},11.,QUIET);
+                if supported&&pressed(ui,&a){choose_album=true;}
                 ui.separator();ui.label(RichText::new("FARGER OG EFFEKTER").size(11.).color(QUIET));
-                for (i,(name,color,_,effect,_)) in rustrgb::BUILTIN.iter().enumerate(){if *effect==4{continue;}
+                for (i,(name,color,_,effect,_)) in rustrgb::BUILTIN.iter().enumerate(){if *effect>=4{continue;}
                     let enabled=*effect==0||can_animate;
                     let (r,_)=ui.allocate_exact_size(vec2(310.,32.),Sense::hover());
                     let a=response(ui,r,("preset-option",i),name,false,enabled);
@@ -518,7 +534,7 @@ impl Studio {
             });ui.add_space(8.);if ui.button("Lukk").clicked(){self.preset_open=false;}
         });
         if modal.should_close(){self.preset_open=false;}
-        if choose_screen{self.select_screen_ambience();}
+        if choose_screen{self.select_screen_ambience();}if choose_album{self.select_album_ambience();}
         if let Some(i)=choice{match rustrgb::builtin_profile(i,core_target(self.target)){Ok(p)=>{self.draft=Draft::from_core(p);self.edit();self.active=false;self.status="Preset valgt · ingen lys sendt".into();},Err(e)=>self.status=e.to_string()}self.preset_open=false;}
     }
     fn settings_view(&mut self,ui:&mut Ui,r:Rect){
@@ -542,21 +558,21 @@ impl Studio {
         line(ui.painter(),pos2(r.left()+10.,r.top()+2.),pos2(r.right()-10.,r.top()+2.),Color32::from_rgb(49,64,79));
         let x=r.left()+22.;let y=r.top()+8.;
         let swatch=rect(x,y+1.,29.,29.);
-        if self.live.as_ref().is_some_and(|l|l.snapshot.spatial_active){
+        if let Some(colors)=self.live.as_ref().filter(|l|l.snapshot.album_ambience_active).and_then(|l|l.snapshot.album_palette){ for (i,c) in colors.into_iter().enumerate(){fill(ui.painter(),rect(swatch.left()+i as f32*10.,swatch.top(),9.,29.),3,Color32::from_rgb(c[0],c[1],c[2]));} }else if self.live.as_ref().is_some_and(|l|l.snapshot.spatial_active){
             fill(ui.painter(),swatch,7,SOFT);stroke(ui.painter(),swatch,7,BORDER);icon(ui.painter(),swatch.center(),Icon::Grid,ACCENT,18.);
         }else{
             let c=self.live.as_ref().filter(|l|l.snapshot.screen_ambience_active).and_then(|l|l.snapshot.screen_ambience_last_rgb).map_or_else(||self.preview_color(),|[r,g,b]|Color32::from_rgb(r,g,b));
             fill(ui.painter(),swatch,7,c);stroke(ui.painter(),swatch,7,Color32::from_white_alpha(70));
         }
         let p=self.draft.core(self.target);
-        let spatial=self.draft.effect==Effect::Ambience&&self.layout.spatial;
-        let plan=self.live.as_ref().and_then(|l|if spatial{self.layout.plan(p.target,&l.snapshot)}else{None});
+        let album=self.draft.effect==Effect::Album;let spatial=album||(self.draft.effect==Effect::Ambience&&self.layout.spatial);
+        let plan=self.live.as_ref().and_then(|l|if album{self.album_layout.plan(p.target,&l.snapshot)}else if spatial{self.layout.plan(p.target,&l.snapshot)}else{None});
         let (label,status,stop_enabled,apply_enabled,apply_label)=if let Some(l)=&self.live{
-            let apply=if spatial{plan.as_ref().is_some_and(|p2|l.can_apply_spatial(p,p2))}else{l.can_apply(p)};
-            let label=if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider..."}else if l.snapshot.spatial_active{"Romlig skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv – annet mål"}else if l.snapshot.screen_ambience_active{"Skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.active{"Effekt sendes – utkast vises"}else{"Utkast – LIVE"};
-            let detail=if l.snapshot.spatial_active{format!("Primærskjerm · maks {} Hz · {}",l.snapshot.spatial_rate_cap,l.snapshot.spatial_sent_fps.map_or("ingen målt sendetakt ennå".into(),|n|format!("sendt ca. {n:.1} FPS")))}else if spatial&&plan.is_none()&&!l.snapshot.busy&&!l.snapshot.active{"Søk etter USB-enheter, kartlegg LED-er og bekreft hvert kart.".into()}else{l.feedback.clone()};
+            let apply=if album{plan.as_ref().is_some_and(|p2|l.can_apply_album(p,p2))}else if spatial{plan.as_ref().is_some_and(|p2|l.can_apply_spatial(p,p2))}else{l.can_apply(p)};
+            let label=if l.closing{"Avslutter trygt"}else if l.snapshot.busy{"Arbeider..."}else if l.snapshot.album_ambience_active{if l.snapshot.album_waiting{"Venter pa nytt cover - lysutgang pauset"}else if l.snapshot.album_palette.is_some(){"Albumpalett aktiv - Stopp avslutter"}else{"Venter pa albumpalett - Stopp avslutter"}}else if l.snapshot.spatial_active{"Romlig skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.screen_ambience_active&&l.snapshot.screen_ambience_target!=Some(core_target(self.target)){"Skjermlesing aktiv – annet mål"}else if l.snapshot.screen_ambience_active{"Skjermlesing aktiv – Stopp avslutter"}else if l.snapshot.active{"Effekt sendes – utkast vises"}else{"Utkast – LIVE"};
+            let detail=if l.snapshot.album_ambience_active{format!("Spotify lokalt - maks {} Hz - {}",l.snapshot.spatial_rate_cap,l.feedback)}else if l.snapshot.spatial_active{format!("Primærskjerm · maks {} Hz · {}",l.snapshot.spatial_rate_cap,l.snapshot.spatial_sent_fps.map_or("ingen målt sendetakt ennå".into(),|n|format!("sendt ca. {n:.1} FPS")))}else if spatial&&plan.is_none()&&!l.snapshot.busy&&!l.snapshot.active{"Søk etter USB-enheter, kartlegg LED-er og bekreft hvert kart.".into()}else{l.feedback.clone()};
             (label,detail,l.available()&&!l.closing&&(l.snapshot.active||l.snapshot.busy||l.snapshot.screen_ambience_active||l.snapshot.spatial_active),apply,"Bruk")
-        }else{(if self.active&&self.draft.effect==Effect::Ambience{"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,self.draft.effect!=Effect::Ambience||screen_supported(self.target),"Forhåndsvis")};
+        }else{(if self.active&&matches!(self.draft.effect,Effect::Ambience|Effect::Album){"Eksempelfarger aktiv"}else if self.active{"Visuell demo aktiv"}else{"Utkast"},self.status.clone(),self.active,!matches!(self.draft.effect,Effect::Ambience|Effect::Album)||screen_supported(self.target),"Forhåndsvis")};
         text(ui.painter(),x+41.,y,label,12.5,TEXT);
         let sr=rect(x+41.,y+17.,r.width()-290.,18.);
         let clip=ui.painter().with_clip_rect(sr);text(&clip,sr.left(),sr.top(),&status,12.,QUIET);
@@ -566,20 +582,32 @@ impl Studio {
         let b=button(ui,apply,"apply",apply_label,Some(Icon::Play),true,apply_enabled);
         if a{if let Some(l)=self.live.as_mut(){l.stop();}else{self.active=false;self.status="Visuell demo stoppet".into();}}
         if b{
-            if let Some(l)=self.live.as_mut(){if spatial{if let Some(plan)=plan{l.ask_spatial_apply(p,plan);}}else{l.ask_apply(p);}}
-            else{self.active=true;self.started=Instant::now();self.status=if self.draft.effect==Effect::Ambience{"Eksempelfarger – ingen skjermlesing".into()}else{"Kun skjermvisning – ingen enhetskommando".into()};}
+            if let Some(l)=self.live.as_mut(){if album{if let Some(plan)=plan{l.ask_album_apply(p,plan);}}else if spatial{if let Some(plan)=plan{l.ask_spatial_apply(p,plan);}}else{l.ask_apply(p);}}
+            else{self.active=true;self.started=Instant::now();self.status=if self.draft.effect==Effect::Album{"Syntetisk albumpalett - ingen medielesing".into()}else if self.draft.effect==Effect::Ambience{"Eksempelfarger – ingen skjermlesing".into()}else{"Kun skjermvisning – ingen enhetskommando".into()};}
         }
     }
     fn apply_modal(&mut self,ctx:&Context){
         let Some(l)=self.live.as_mut()else{return;};let Some(p)=l.pending else{return;};
         let spatial=l.pending_spatial.clone();
-        let valid=spatial.as_ref().map_or_else(||l.can_apply(p),|plan|l.can_apply_spatial(p,plan));
+        let valid=spatial.as_ref().map_or_else(||l.can_apply(p),|plan|if p.effect==5{l.can_apply_album(p,plan)}else{l.can_apply_spatial(p,plan)});
         if l.closing||!valid{l.pending=None;l.pending_spatial=None;return;}
         let mut ok=false;let mut cancel=false;
         let modal=Modal::new(Id::new("confirm-live-apply")).show(ctx,|ui|{
             ui.set_width(390.);ui.heading("Bruke fysisk belysning?");
             ui.label(format!("Mål: {} · Intensitet {}%",DEVICES[ui_target(p.target)].0,p.level));
-            if p.effect==4{
+            if p.effect==5{
+                ui.label(RichText::new("Bruk leser coverfargene fra Spotify som spiller lokalt i Windows.").strong());
+                ui.label("Kun fargene brukes. Ingen coverbilder lagres eller vises; ingen lyd, tekst, konto eller nettverkskall.");
+                ui.label("Stopp avslutter lesing og sending. Pause, manglende cover, sesjonsfeil eller skjermlas stanser effekten uten automatisk gjenopptak.");
+                ui.label("Nytt cover i samme aktive Spotify-sesjon kan gi en rolig overgang pa 4 s. Lysutgang pauses mens vi venter. Endret avspillingsstatus kan kreve ny bekreftelse.");ui.label("Rolig fargedrift 45 s. Intensitet maks 70 prosent.");
+                if let Some(plan)=&spatial{
+                    ui.label(format!("Sikker sendetakt: maks {} FPS",l.snapshot.spatial_rate_cap));
+                    for device in &plan.devices{
+                        ui.label(format!("{} - {} bekreftede LED-posisjoner",if device.slot==0{"MSI"}else{"HyperX"},device.positions.len()));
+                    }
+                    ui.label("Utkastet fryses ved bekreftelse. Fysiske farger og LED-rekkefolge skal verifiseres.");
+                }
+            }else if p.effect==4{
                 ui.label(RichText::new("Bruk starter lokal skjermlesing av primærskjermen.").strong());
                 ui.label("Ingen bilder lagres eller sendes. Stopp stanser skjermlesing og videre sending.");
                 if let Some(plan)=&spatial{
@@ -626,7 +654,7 @@ impl eframe::App for Studio {
             match self.tab{Tab::Lighting=>self.lighting(ui,body),Tab::Devices=>self.device_view(ui,body),Tab::Profiles=>self.profile_view(ui,body),Tab::Settings=>self.settings_view(ui,body)}
             self.footer(ui,foot);self.profile_dropdown(ui,header);
         });
-        self.preset_modal(ctx);self.layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));self.apply_modal(ctx);
+        self.preset_modal(ctx);if self.draft.effect==Effect::Album{self.album_layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}else{self.layout.mapping_modal(ctx,self.live.as_ref().map(|l|&l.snapshot));}self.apply_modal(ctx);
         if self.live.is_none()&&self.active&&!self.reduced_motion&&self.draft.effect!=Effect::Solid{ctx.request_repaint_after(std::time::Duration::from_millis(50));}
         // Explicit QA option captures only this application's own rendered framebuffer.
         // Default mode has no filesystem writes; no desktop or other window is captured.
@@ -640,14 +668,14 @@ impl eframe::App for Studio {
                     let pixels:Vec<u8>=im.pixels.iter().flat_map(|p|p.to_array()).collect();
                     let result=std::fs::OpenOptions::new().write(true).create_new(true).open(self.capture_name).map_err(|e|e.to_string()).and_then(|f|::image::codecs::png::PngEncoder::new(f).write_image(&pixels,im.size[0] as u32,im.size[1] as u32,::image::ExtendedColorType::Rgba8).map_err(|e|e.to_string()));
                     self.capture_frame=None;if result.is_err(){self.status="Kunne ikke lagre QA-skjermbilde".into();}
-                    if self.capture_name=="RustRGB-Studio-spatial-preview.png"{ctx.send_viewport_cmd(ViewportCommand::Close);}
+                    if matches!(self.capture_name,"RustRGB-Studio-spatial-preview.png"|"RustRGB-Studio-album-preview.png"){ctx.send_viewport_cmd(ViewportCommand::Close);}
                 }
             }
         }
     }
 }
 fn main()->eframe::Result<()>{
-    let args:Vec<String>=std::env::args().collect();let compact=args.iter().any(|a|a=="--compact");let final_capture=args.iter().any(|a|a=="--capture-preview-final");let capture=final_capture||args.iter().any(|a|a=="--capture-preview"||a=="--capture-ambience-preview");let ambience_preview=args.iter().any(|a|a=="--ambience-preview"||a=="--capture-ambience-preview");let live_requested=args.iter().any(|a|a=="--live")&&!capture&&!ambience_preview;
+    let args:Vec<String>=std::env::args().collect();let compact=args.iter().any(|a|a=="--compact");let final_capture=args.iter().any(|a|a=="--capture-preview-final");let capture=final_capture||args.iter().any(|a|a=="--capture-preview"||a=="--capture-ambience-preview"||a=="--capture-album-preview");let ambience_preview=args.iter().any(|a|a=="--ambience-preview"||a=="--capture-ambience-preview");let album_preview=args.iter().any(|a|a=="--album-preview"||a=="--capture-album-preview");let live_requested=args.iter().any(|a|a=="--live")&&!capture&&!ambience_preview&&!album_preview;
     let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_title(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"}).with_inner_size(if compact{[900.,680.]}else{[1120.,720.]}).with_min_inner_size([900.,680.]),renderer:eframe::Renderer::Glow,vsync:true,multisampling:0,depth_buffer:0,stencil_buffer:0,..Default::default()};
     eframe::run_native(if live_requested{"RustRGB Studio · LIVE"}else{"RustRGB Studio · UI Preview"},opts,Box::new(move |cc|{
         let mut style=(*cc.egui_ctx.style()).clone();style.visuals=Visuals::dark();style.visuals.panel_fill=SHELL;style.visuals.window_fill=SURFACE;style.visuals.override_text_color=Some(TEXT);style.visuals.extreme_bg_color=SOFT;style.visuals.selection.bg_fill=Color32::from_rgb(63,94,119);
@@ -659,7 +687,7 @@ fn main()->eframe::Result<()>{
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0,"StudioRegular".into());
         fonts.families.insert(FontFamily::Name("StudioSemibold".into()),vec!["StudioSemibold".into(),"StudioRegular".into()]);
         cc.egui_ctx.set_fonts(fonts);
-        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.live=Some(Live::new());}if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
+        let mut studio=Studio::default();if live_requested{studio.tab=Tab::Devices;studio.live=Some(Live::new());}if album_preview{studio.choose_target(4);studio.select_album_ambience();}else if ambience_preview{studio.choose_target(4);studio.select_screen_ambience();}if capture{studio.capture_frame=Some(0);studio.capture_name=if album_preview{"RustRGB-Studio-album-preview.png"}else if ambience_preview{"RustRGB-Studio-spatial-preview.png"}else if compact{"RustRGB-Studio-compact-preview.png"}else if final_capture{"RustRGB-Studio-final-preview.png"}else{"RustRGB-Studio-actual-preview.png"};}Ok(Box::new(studio))
     }))
 }
 #[cfg(test)]
@@ -675,6 +703,13 @@ mod tests{
         s.choose_target(0);assert!(s.draft.effect==Effect::Ambience);assert!(!s.select_screen_ambience());assert!(s.live.is_none());
         s.choose_target(2);assert!(s.select_screen_ambience());assert_eq!(s.draft.core(s.target).target,1);assert!(!s.active);s.choose_target(4);assert!(s.select_screen_ambience());assert_eq!(s.draft.core(s.target).target,4);assert!(s.live.is_none());
     }
+    #[test]fn album_is_usb_only_and_draft_only(){
+        let mut s=Studio::default();s.choose_target(4);assert!(s.select_album_ambience());assert!(s.draft.effect==Effect::Album);assert!(s.live.is_none());assert!(!s.active);
+        let p=s.draft.core(s.target);assert_eq!(p.effect,5);assert_eq!(p.target,4);assert_eq!(p.speed,100);
+        s.draft.brightness=1.;assert_eq!(s.draft.core(s.target).level,70);
+        s.choose_target(3);assert!(!s.select_album_ambience());assert!(!s.active);
+        s.choose_target(0);assert!(!s.select_album_ambience());assert!(s.live.is_none());
+    }
     #[test]fn preview_guard(){let mut a=Studio::default();a.choose_target(1);a.draft.effect=Effect::Rainbow;a.choose_target(3);assert!(a.draft.effect==Effect::Solid);a.choose_target(0);assert!(a.draft.effect==Effect::Solid);assert!(!a.active);}
     #[test]fn real_pointer_changes_hsv_and_slider(){
         let ctx=Context::default();let mut sat=0.1;let mut val=0.9;let mut level=0.2;
@@ -689,7 +724,7 @@ mod tests{
     #[test]fn preview_routes_only_drafts(){
         let mut s=Studio::default();assert!(s.live.is_none());assert_eq!(core_target(0),3);assert_eq!(core_target(1),0);assert_eq!(core_target(2),1);assert_eq!(core_target(3),2);assert_eq!(core_target(4),4);
         for i in 0..rustrgb::BUILTIN.len(){let p=rustrgb::builtin_profile(i,0).unwrap();let d=Draft::from_core(p);assert_eq!(d.core(1).rgb,p.rgb);assert_eq!(d.core(1).effect,p.effect);}
-        assert_eq!(rustrgb::BUILTIN.len(),21);assert!(rustrgb::builtin_profile(19,2).is_err());
+        assert_eq!(rustrgb::BUILTIN.len(),22);assert!(rustrgb::builtin_profile(21,2).is_err());assert!(rustrgb::builtin_profile(19,2).is_err());
         s.choose_target(3);assert!(!s.supports_animation());assert!(s.draft.effect==Effect::Solid);
         s.profiles.push(Profile{name:"Mock profile".into(),draft:Draft::new(0.2,0.3,0.4),target:Some(2)});s.load_profile(4);assert_eq!(s.target,2);assert!(s.live.is_none());
     }

@@ -1,4 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
+mod album_color;
+mod album_media;
+mod album_runtime;
 mod ambience_capture;
 mod ambience_color;
 mod ambience_runtime;
@@ -6,6 +9,7 @@ mod backend;
 mod controller;
 mod govee;
 mod sdk;
+pub use album_color::{ALBUM_BRIGHTNESS_CAP, Palette};
 pub use controller::*;
 // Public spatial DTOs are draft data, never device authorization. Exact fresh SDK geometry
 // is checked independently in the worker before any capture or LED vector send.
@@ -45,7 +49,7 @@ impl SpatialPlan {
         geometry: &[Option<SpatialGeometry>; 2],
     ) -> io::Result<()> {
         profile.validate()?;
-        if profile.effect != SCREEN_AMBIENCE
+        if !matches!(profile.effect, SCREEN_AMBIENCE | ALBUM_AMBIENCE)
             || !matches!(profile.target, 0 | 1 | 4)
             || !(15..=30).contains(&self.fps)
         {
@@ -136,16 +140,18 @@ fn free() -> io::Result<()> {
         Ok(())
     }
 }
-pub const EFFECT_NAMES: [&str; 5] = [
+pub const EFFECT_NAMES: [&str; 6] = [
     "Fast farge",
     "Pust",
     "Regnbue",
     "Fargeskift",
     "Screen Ambience",
+    "Album Ambience",
 ];
 pub const SCREEN_AMBIENCE: usize = 4;
+pub const ALBUM_AMBIENCE: usize = 5;
 pub const TARGET_NAMES: [&str; 5] = ["MSI", "HyperX", "PC-lys", "Alle", "Begge USB"];
-pub const BUILTIN: [(&str, [u8; 3], u8, usize, u16); 21] = [
+pub const BUILTIN: [(&str, [u8; 3], u8, usize, u16); 22] = [
     ("Rav", [255, 176, 74], 45, 0, 100),
     ("Peis", [255, 118, 46], 25, 0, 100),
     ("Honning", [255, 201, 128], 40, 0, 100),
@@ -167,6 +173,7 @@ pub const BUILTIN: [(&str, [u8; 3], u8, usize, u16); 21] = [
     ("Rolig spektrum", [98, 205, 247], 35, 2, 60),
     ("Kontrastskift", [66, 107, 194], 35, 3, 80),
     ("Screen Ambience", [0, 0, 0], 40, SCREEN_AMBIENCE, 100),
+    ("Album Ambience", [0, 0, 0], 40, ALBUM_AMBIENCE, 100),
 ];
 pub fn builtin_profile(index: usize, target: usize) -> io::Result<Profile> {
     let &(_, rgb, level, effect, speed) = BUILTIN
@@ -213,6 +220,7 @@ impl Profile {
         if self.target > 4
             || self.effect >= EFFECT_NAMES.len()
             || !(1..=100).contains(&self.level)
+            || (self.effect == ALBUM_AMBIENCE && self.level > ALBUM_BRIGHTNESS_CAP)
             || !(25..=200).contains(&self.speed)
             || (self.selected(2) && self.effect != 0)
         {
@@ -329,13 +337,17 @@ pub fn decode_profiles(raw: &str) -> io::Result<Profiles> {
     Ok(list)
 }
 pub fn profiles_path() -> io::Result<std::path::PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("rust-rgb-profiles-studio-ambience.json"))
+    Ok(std::env::current_exe()?.with_file_name("rust-rgb-profiles-studio-album.json"))
 }
 pub fn load_profiles() -> io::Result<Profiles> {
     let path = profiles_path()?;
     // Do not write the fallback profile schema: it cannot read the new screen effect.
     // Legacy import is read-only; explicit save writes only the dedicated new file.
     if !path.exists() {
+        let spatial = path.with_file_name("rust-rgb-profiles-studio-ambience.json");
+        if spatial.exists() {
+            return load_profiles_at(&spatial);
+        }
         return load_profiles_at(&path.with_file_name("rust-rgb-profiles-v2.json"));
     }
     load_profiles_at(&path)
@@ -506,7 +518,7 @@ fn palette_speed_and_named_profile_roundtrip() {
             ..original
         },
         Profile {
-            effect: 5,
+            effect: 6,
             ..original
         },
         Profile {

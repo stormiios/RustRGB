@@ -50,11 +50,20 @@ fn synthetic(x: f32, y: f32, phase: f32) -> Color32 {
     let channel=|i:usize| ((tl[i]*(1.-x)+tr[i]*x)*(1.-y)+(bl[i]*(1.-x)+br[i]*x)*y).round() as u8;
     Color32::from_rgb(channel(0),channel(1),channel(2))
 }
-fn draw_field(p:&Painter,r:Rect,phase:f32) {
+pub(crate) fn album_color(x:f32,y:f32,phase:f32,palette:Option<[[u8;3];3]>)->Color32 {
+    let colors=palette.unwrap_or([[202,119,167],[88,123,200],[62,48,109]]);
+    let angle=phase.rem_euclid(45.)/45.*std::f32::consts::TAU;
+    let t=(x*0.75+y*0.25+angle.sin()*0.10).clamp(0.,1.)*2.;
+    let k=(t.floor() as usize).min(1);let f=t-k as f32;
+    let c=[0,1,2].map(|i|(colors[k][i] as f32*(1.-f)+colors[k+1][i] as f32*f).round() as u8);
+    Color32::from_rgb(c[0],c[1],c[2])
+}
+fn draw_field(p:&Painter,r:Rect,phase:f32,album:bool,palette:Option<[[u8;3];3]>) {
+    let color=|x,y|if album{album_color(x,y,phase,palette)}else{synthetic(x,y,phase)};
     for iy in 0..6 { for ix in 0..10 {
         let (x,y)=(ix as f32/10.,iy as f32/6.);let (xx,yy)=((ix+1)as f32/10.,(iy+1)as f32/6.);
         let a=screen_to_point(r,LedPosition{x,y});let b=screen_to_point(r,LedPosition{x:xx,y:yy});
-        grad_mesh(p,Rect::from_min_max(a,b),[synthetic(x,y,phase),synthetic(xx,y,phase),synthetic(xx,yy,phase),synthetic(x,yy,phase)]);
+        grad_mesh(p,Rect::from_min_max(a,b),[color(x,y),color(xx,y),color(xx,yy),color(x,yy)]);
     }}
 }
 fn number_field(ui:&mut Ui,r:Rect,widget:DragValue<'_>)->Response {
@@ -137,7 +146,9 @@ impl LayoutDraft {
         (!devices.is_empty()).then_some(SpatialPlan{devices,fps:self.fps})
     }
     pub fn choose_target(&mut self,target:usize){if target==0||target==1{self.selected=target;} self.drag=None;}
-    fn canvas(&mut self,ui:&mut Ui,r:Rect,target:usize,phase:f32)->bool {
+    #[cfg(test)]
+    fn canvas(&mut self,ui:&mut Ui,r:Rect,target:usize,phase:f32)->bool {self.canvas_mode(ui,r,target,phase,false,None)}
+    fn canvas_mode(&mut self,ui:&mut Ui,r:Rect,target:usize,phase:f32,album:bool,palette:Option<[[u8;3];3]>)->bool {
         let a=ui.interact(r,ui.id().with("layout-canvas"),Sense::click_and_drag());
         a.widget_info(||WidgetInfo::labeled(WidgetType::Other,true,"Skjermoppsett. Dra område, dra hjørnet for å endre størrelse."));
         let mut changed=false;
@@ -166,14 +177,14 @@ impl LayoutDraft {
             if dx!=0.||dy!=0.{let mut t=self.devices[self.selected].transform;t.center_x+=dx;t.center_y+=dy;let t=fit(t);if t.validate().is_ok(){self.devices[self.selected].transform=t;changed=true;}}
         }
         let p=ui.painter().with_clip_rect(r);
-        draw_field(&p,r,phase);stroke(&p,r,4,if a.has_focus(){ACCENT}else{BORDER});
+        draw_field(&p,r,phase,album,palette);stroke(&p,r,4,if a.has_focus(){ACCENT}else{BORDER});
         for i in [1-self.selected,self.selected] {
             let place=&self.devices[i];let Some(corners)=canvas_corners(r,place.transform)else{continue;};
             let sel=self.selected==i;let used=target_includes(target,i);
             let edge=if sel{Color32::WHITE}else if used {Color32::from_rgb(180,213,237)}else{Color32::from_white_alpha(105)};
             p.add(Shape::convex_polygon(corners.to_vec(),Color32::from_black_alpha(if sel{45}else{85}),Stroke::new(if sel{2_f32}else{1_f32},edge)));
             // Only real SDK/user-mapped LED positions are displayed. No fabricated hardware map.
-            if place.geometry.is_some(){for led in place.positions.iter().flatten(){if let Ok(mapped)=place.transform.map(*led){let at=screen_to_point(r,mapped);p.circle_filled(at,2.4,synthetic(mapped.x,mapped.y,phase));p.circle_stroke(at,2.4,Stroke::new(0.7_f32,Color32::from_black_alpha(150)));}}}
+            if place.geometry.is_some(){for led in place.positions.iter().flatten(){if let Ok(mapped)=place.transform.map(*led){let at=screen_to_point(r,mapped);p.circle_filled(at,2.4,if album{album_color(mapped.x,mapped.y,phase,palette)}else{synthetic(mapped.x,mapped.y,phase)});p.circle_stroke(at,2.4,Stroke::new(0.7_f32,Color32::from_black_alpha(150)));}}}
             let center=screen_to_point(r,LedPosition{x:place.transform.center_x,y:place.transform.center_y});
             let label=rect(center.x-33.,center.y-10.,66.,20.);
             fill(&p,label,5,Color32::from_black_alpha(175));centered(&p,label,NAMES[i],11.5,Color32::WHITE);
@@ -208,48 +219,47 @@ impl LayoutDraft {
         if button(ui,rect(x+w-64.,gy+20.,64.,26.),"reset-transform","Nullstill",None,false,true){self.devices[selected].transform=initial(selected);changed=true;}
         changed
     }
-    pub fn editor(&mut self,ui:&mut Ui,r:Rect,target:usize,snapshot:Option<&Snapshot>,brightness:&mut f32,phase:f32,preset_open:&mut bool)->bool{
-        self.sync(snapshot);
+    pub fn editor_mode(&mut self,ui:&mut Ui,r:Rect,target:usize,snapshot:Option<&Snapshot>,brightness:&mut f32,phase:f32,preset_open:&mut bool,album:bool)->bool{
+        self.sync(snapshot);if album{self.spatial=true;*brightness=brightness.clamp(0.01,0.70);}
         let card=rect(r.center().x-r.width().min(775.)/2.,r.top(),r.width().min(775.),(r.height()-111.).min(365.));
         let controls=rect(card.left(),card.bottom()+14.,card.width(),94.);
         panel(ui.painter(),card);panel(ui.painter(),controls);
         let x=card.left()+20.;let y=card.top()+13.;let w=card.width()-40.;
-        text(ui.painter(),x,y,"Screen Ambience",19.,TEXT);
-        text(ui.painter(),x,y+25.,"Farger fra skjermen · lokal kontroll",12.,MUTED);
-        if button(ui,rect(card.right()-20.-164.-116.,y+3.,108.,29.),"ambience-preset","Velg preset",Some(Icon::Chevron),false,true){*preset_open=true;}
+        text(ui.painter(),x,y,if album{"Album Ambience"}else{"Screen Ambience"},19.,TEXT);
+        text(ui.painter(),x,y+25.,if album{"Rolige coverfarger - lokal Spotify"}else{"Farger fra skjermen - lokal kontroll"},12.,MUTED);
+        if button(ui,rect(card.right()-20.-if album{108.}else{280.},y+3.,108.,29.),"ambience-preset","Velg preset",Some(Icon::Chevron),false,true){*preset_open=true;}
         let old_mode=self.spatial;
-        for(i,(spatial,label))in[(true,"Romlig"),(false,"Én farge")].into_iter().enumerate(){
+        if !album{for(i,(spatial,label))in[(true,"Romlig"),(false,"Én farge")].into_iter().enumerate(){
             let q=rect(card.right()-20.-164.+i as f32*84.,y+3.,80.,29.);
             let a=response(ui,q,("ambience-mode",i),label,self.spatial==spatial,true);
             fill(ui.painter(),q,6,if self.spatial==spatial{SOFT}else{SURFACE});stroke(ui.painter(),q,6,if self.spatial==spatial{ACCENT}else{BORDER});centered(ui.painter(),q,label,12.,TEXT);
             if pressed(ui,&a){self.spatial=spatial;self.drag=None;}
         }
-        let source_y=y+52.;
-        let source_label=if snapshot.is_some_and(|s|s.screen_ambience_active||s.spatial_active){"Primærskjerm · lesing aktiv · kun eksempelfarger her"}else{"Primærskjerm · eksempelfarger (ingen skjerm lest)"};
+        }let source_y=y+52.;
+        let palette=if album{snapshot.filter(|s|s.album_ambience_active).and_then(|s|s.album_palette)}else{None};let source_label=if album{if snapshot.is_some_and(|s|s.album_waiting){"Venter pa nytt cover - lysutgang pauset"}else if palette.is_some(){"Spotify - aktiv lokal fargepalett (ikke coverbildet)"}else if snapshot.is_some_and(|s|s.album_ambience_active){"Venter pa Spotify-palett - eksempelfarger"}else{"Eksempelpalett - ingen cover lest"}}else if snapshot.is_some_and(|s|s.screen_ambience_active){"Primærskjerm · lesing aktiv · kun eksempelfarger her"}else{"Primærskjerm · eksempelfarger (ingen skjerm lest)"};
         text(ui.painter(),x,source_y,source_label,11.5,QUIET);
         let canvas_w=if self.spatial{(w*0.53).min(385.)}else{w};
         let canvas=rect(x,source_y+23.,canvas_w,(card.bottom()-47.-(source_y+23.)).max(120.));
         let mut changed=old_mode!=self.spatial;
         if self.spatial{
-            changed|=self.canvas(ui,canvas,target,phase);
+            changed|=self.canvas_mode(ui,canvas,target,phase,album,palette);
             changed|=self.transform_controls(ui,rect(canvas.right()+19.,canvas.top(),w-canvas.width()-19.,canvas.height()),snapshot);
         }else{
             let p=ui.painter();let c=synthetic(0.5,0.5,phase);fill(p,canvas,8,c);centered(p,canvas,"EKSEMPELFARGE · HELE SKJERMEN",13.,TEXT);
         }
         line(ui.painter(),pos2(x,card.bottom()-36.),pos2(card.right()-20.,card.bottom()-36.),BORDER);
-        let label=if matches!(target,0|1|4){if self.spatial{"Dra område og hjørne · bekreft hvert LED-kart før Bruk."}else{"Én farge for valgte USB-enheter. Ingen romlig kartlegging."}}else{"Screen Ambience støttes bare på MSI / HyperX; Govee forblir statisk."};
+        let label=if album&&!matches!(target,0|1|4){"Album Ambience: kun MSI / HyperX. Govee forblir statisk."}else if matches!(target,0|1|4){if self.spatial{"Dra område og hjørne · bekreft hvert LED-kart før Bruk."}else{"Én farge for valgte USB-enheter. Ingen romlig kartlegging."}}else{"Screen Ambience støttes bare på MSI / HyperX; Govee forblir statisk."};
         text(ui.painter(),x,card.bottom()-25.,label,12.,MUTED);
         let cx=controls.left()+18.;let cy=controls.top()+11.;let left=(controls.width()-36.)*0.51-9.;
         text(ui.painter(),cx,cy,"Intensitet",13.,TEXT);
         ui.painter().text(pos2(cx+left,cy),Align2::RIGHT_TOP,format!("{}%",(*brightness*100.).round() as u32),FontId::proportional(12.),MUTED);
-        if slider(ui,rect(cx,cy+22.,left,21.),"Intensitet",brightness,ACCENT){*brightness=brightness.max(0.01);changed=true;}
-        text(ui.painter(),cx,cy+57.,"Fast, rolig utjevning · lokal analyse",11.5,QUIET);
+        let mut intensity=if album{*brightness/0.70}else{*brightness};if slider(ui,rect(cx,cy+22.,left,21.),"Intensitet",&mut intensity,ACCENT){*brightness=(intensity*if album{0.70}else{1.}).max(0.01);changed=true;}
+        text(ui.painter(),cx,cy+57.,if album{"Maks 70% - 45 s drift / 4 s overgang"}else{"Fast, rolig utjevning - lokal analyse"},11.5,QUIET);
         let rx=cx+left+30.;let rw=controls.right()-18.-rx;
         line(ui.painter(),pos2(rx-15.,cy+2.),pos2(rx-15.,controls.bottom()-11.),BORDER);
         let cap=snapshot.map_or(SPATIAL_SAFE_RATE_CAP,|s|s.spatial_rate_cap);
-        text(ui.painter(),rx,cy,if self.spatial{"Ønsket oppdatering"}else{"Oppdatering"},13.,TEXT);
-        if self.spatial{
-            let old=self.fps;
+        text(ui.painter(),rx,cy,if album{"Oppdatering"}else if self.spatial{"Ønsket oppdatering"}else{"Oppdatering"},13.,TEXT);
+        if album{text(ui.painter(),rx,cy+24.,format!("Maks {cap} FPS - rolig overgang"),12.,MUTED);text(ui.painter(),rx,cy+57.,"Fysisk test gjenstar",11.5,QUIET);}else if self.spatial{ let old=self.fps;
             number_field(ui,rect(rx,cy+20.,rw.min(143.),27.),DragValue::new(&mut self.fps).range(15..=30).speed(1).suffix(" FPS"));
             if self.fps!=old{changed=true;}
             let p=ui.painter().with_clip_rect(rect(rx,cy+55.,rw,20.));text(&p,rx,cy+55.,format!("Sikker grense: {cap} FPS · fysisk test gjenstår"),11.5,QUIET);

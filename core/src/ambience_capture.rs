@@ -317,6 +317,38 @@ impl Drop for SessionWatch {
     }
 }
 
+// Album mode reuses the privacy/session latch only. It never constructs a
+// display capture, resource DC, image buffer or accesses desktop pixels.
+pub(crate) struct LocalSessionGuard {
+    session: u32,
+    watch: SessionWatch,
+}
+impl LocalSessionGuard {
+    pub(crate) fn start(
+        explicit: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, CaptureError> {
+        require_activation(explicit, cancelled)?;
+        let session = local_console()?;
+        default_desktop()?;
+        let guard = Self {
+            session,
+            watch: SessionWatch::start()?,
+        };
+        guard.check(cancelled)?;
+        Ok(guard)
+    }
+    pub(crate) fn check(&self, cancelled: &impl Fn() -> bool) -> Result<(), CaptureError> {
+        require_activation(true, cancelled)?;
+        self.watch.check()?;
+        if local_console()? != self.session {
+            return Err(CaptureError::SessionUnavailable);
+        }
+        default_desktop()?;
+        self.watch.check()?;
+        require_activation(true, cancelled)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Display {
     monitor: HMONITOR,

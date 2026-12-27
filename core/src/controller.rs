@@ -57,6 +57,10 @@ pub struct Snapshot {
     pub spatial_target_fps: Option<u8>,
     pub spatial_rate_cap: u8,
     pub spatial_sent_fps: Option<f32>,
+    pub album_ambience_active: bool,
+    pub album_waiting: bool,
+    pub album_ambience_target: Option<usize>,
+    pub album_palette: Option<[[u8; 3]; 3]>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -75,6 +79,10 @@ impl Default for Snapshot {
             spatial_target_fps: None,
             spatial_rate_cap: SPATIAL_SAFE_RATE_CAP,
             spatial_sent_fps: None,
+            album_ambience_active: false,
+            album_waiting: false,
+            album_ambience_target: None,
+            album_palette: None,
         }
     }
 }
@@ -108,6 +116,8 @@ pub enum Command {
     ApplyScreenAmbience(Profile),
     /// Explicit separate confirmation with a frozen exact SDK-index plan.
     ApplySpatialAmbience(Profile, SpatialPlan),
+    /// Explicit local media consent, separate from screen capture or ordinary Apply.
+    ApplyAlbumAmbience(Profile, SpatialPlan),
 }
 
 // One worker, one pending operation at most. Frontend draft state and local previews live separately.
@@ -168,7 +178,10 @@ impl Controller {
             Command::Apply(p) => validate_apply(*p, false)?,
             Command::ApplyScreenAmbience(p) => validate_apply(*p, true)?,
             Command::ApplySpatialAmbience(p, plan) => {
-                plan.validate(*p, &self.snapshot().spatial_geometry)?
+                validate_spatial_mode(*p, plan, &self.snapshot().spatial_geometry, false)?
+            }
+            Command::ApplyAlbumAmbience(p, plan) => {
+                validate_spatial_mode(*p, plan, &self.snapshot().spatial_geometry, true)?
             }
             _ => {}
         }
@@ -215,6 +228,7 @@ struct State {
     snapshot: Snapshot,
     ambience: Option<ambience_runtime::Ambience>,
     spatial: Option<ambience_runtime::SpatialAmbience>,
+    album: Option<album_runtime::AlbumAmbience>,
     proofs: [Option<sdk::GeometryProof>; 2],
     spatial_last: [Option<Vec<[u8; 3]>>; 2],
     spatial_last_sent: Option<Instant>,
@@ -232,6 +246,7 @@ impl Default for State {
             snapshot: Default::default(),
             ambience: None,
             spatial: None,
+            album: None,
             proofs: Default::default(),
             spatial_last: Default::default(),
             spatial_last_sent: None,
@@ -253,6 +268,11 @@ fn check(cancel: &Cancel) -> io::Result<()> {
 }
 fn validate_apply(p: Profile, screen: bool) -> io::Result<()> {
     p.validate()?;
+    if p.effect == ALBUM_AMBIENCE {
+        return Err(Error::other(
+            "Album Ambience requires explicit local media activation and calibrated plan",
+        ));
+    }
     if screen != (p.effect == SCREEN_AMBIENCE) {
         return Err(Error::other(
             "Screen Ambience requires explicit activation, not ordinary Apply",
@@ -265,6 +285,19 @@ fn validate_apply(p: Profile, screen: bool) -> io::Result<()> {
     }
     Ok(())
 }
+fn validate_spatial_mode(
+    p: Profile,
+    plan: &SpatialPlan,
+    geometry: &[Option<SpatialGeometry>; 2],
+    album: bool,
+) -> io::Result<()> {
+    if (album && p.effect != ALBUM_AMBIENCE) || (!album && p.effect != SCREEN_AMBIENCE) {
+        return Err(Error::other(
+            "Ambience mode requires its own explicit consent",
+        ));
+    }
+    plan.validate(p, geometry)
+}
 fn lost(d: &mut DeviceStatus, detail: &str) {
     *d = DeviceStatus {
         state: DeviceState::Locked,
@@ -276,6 +309,11 @@ impl State {
     fn stop(&mut self) {
         self.ambience = None;
         self.spatial = None;
+        self.album = None;
+        self.snapshot.album_ambience_active = false;
+        self.snapshot.album_waiting = false;
+        self.snapshot.album_ambience_target = None;
+        self.snapshot.album_palette = None;
         self.spatial_last = Default::default();
         self.spatial_last_sent = None;
         self.snapshot.spatial_active = false;
@@ -367,7 +405,8 @@ impl State {
             Command::Scan => self.scan(c),
             Command::Apply(p) => self.apply(p, c, false),
             Command::ApplyScreenAmbience(p) => self.apply(p, c, true),
-            Command::ApplySpatialAmbience(p, plan) => self.apply_spatial(p, plan, c),
+            Command::ApplySpatialAmbience(p, plan) => self.apply_spatial(p, plan, c, false),
+            Command::ApplyAlbumAmbience(p, plan) => self.apply_spatial(p, plan, c, true),
         }
     }
     fn scan(&mut self, c: &Cancel) -> io::Result<()> {
@@ -475,8 +514,14 @@ impl State {
         Ok(())
     }
 
-    fn apply_spatial(&mut self, p: Profile, plan: SpatialPlan, c: &Cancel) -> io::Result<()> {
-        plan.validate(p, &self.snapshot.spatial_geometry)?;
+    fn apply_spatial(
+        &mut self,
+        p: Profile,
+        plan: SpatialPlan,
+        c: &Cancel,
+        album: bool,
+    ) -> io::Result<()> {
+        validate_spatial_mode(p, &plan, &self.snapshot.spatial_geometry, album)?;
         free()?;
         check(c)?;
         require_backend(&mut self.backend)?;
@@ -499,21 +544,37 @@ impl State {
         check(c)?;
         // The plan is now frozen and bound to the freshly opened exact SDK descriptor.
         let fps = plan.fps;
-        self.spatial = Some(ambience_runtime::SpatialAmbience::start(plan, &|| {
-            check(c).is_err()
-        })?);
+        if album {
+            self.album = Some(album_runtime::AlbumAmbience::start(plan, &|| {
+                check(c).is_err()
+            })?);
+        } else {
+            self.spatial = Some(ambience_runtime::SpatialAmbience::start(plan, &|| {
+                check(c).is_err()
+            })?);
+        }
         self.sdk = Some(sdk);
         self.profile = p;
         self.start = Some(Instant::now());
-        self.snapshot.screen_ambience_active = true;
-        self.snapshot.screen_ambience_target = Some(p.target);
+        self.snapshot.screen_ambience_active = !album;
+        self.snapshot.screen_ambience_target = (!album).then_some(p.target);
+        self.snapshot.album_ambience_active = album;
+        self.snapshot.album_ambience_target = album.then_some(p.target);
         self.snapshot.spatial_active = true;
         self.snapshot.spatial_target_fps = Some(fps);
         self.tick_spatial(c)?;
         self.snapshot.active = true;
-        self.snapshot.message = format!(
-            "Spatial capture active: requested {fps} FPS; unvalidated physical rate capped at {SPATIAL_SAFE_RATE_CAP} Hz. Stop ends capture."
-        );
+        self.snapshot.message = if album && self.snapshot.album_waiting {
+            "Album Ambience waiting for fresh same-session cover; no writes while invalid.".into()
+        } else if album {
+            format!(
+                "Album Ambience active, local Spotify palette, brightness capped at 70%, hardware rate capped at {SPATIAL_SAFE_RATE_CAP} Hz. Stop ends local media access."
+            )
+        } else {
+            format!(
+                "Spatial capture active: requested {fps} FPS; unvalidated physical rate capped at {SPATIAL_SAFE_RATE_CAP} Hz. Stop ends capture."
+            )
+        };
         Ok(())
     }
     fn tick_spatial(&mut self, c: &Cancel) -> io::Result<()> {
@@ -533,16 +594,34 @@ impl State {
         }
         require_backend(&mut self.backend)?;
         check(c)?;
-        let spatial = self
-            .spatial
-            .as_mut()
-            .ok_or_else(|| Error::other("Spatial capture missing"))?;
+        if self.spatial.is_some() == self.album.is_some() {
+            return Err(Error::other("Exactly one approved spatial source required"));
+        }
+        let spatial = &mut self.spatial;
+        let album = &mut self.album;
         let sdk = self
             .sdk
             .as_mut()
             .ok_or_else(|| Error::other("Verified USB SDK missing"))?;
-        let Some(mut frame) = spatial.step(self.profile.level, &|| check(c).is_err())? else {
-            return Ok(());
+        let (mut frame, palette) = if let Some(album) = album.as_mut() {
+            let Some((frame, palette)) = album.step(self.profile.level, &|| check(c).is_err())?
+            else {
+                if album.waiting() {
+                    self.snapshot.album_waiting = true;
+                    self.snapshot.album_palette = None;
+                    self.snapshot.spatial_sent_fps = None;
+                    self.snapshot.message="Album Ambience waiting for fresh same-session cover; no writes while invalid.".into();
+                }
+                return Ok(());
+            };
+            (frame, Some(palette.colors))
+        } else if let Some(spatial) = spatial.as_mut() {
+            let Some(frame) = spatial.step(self.profile.level, &|| check(c).is_err())? else {
+                return Ok(());
+            };
+            (frame, None)
+        } else {
+            return Err(Error::other("Spatial source missing"));
         };
         // Validate complete group before the first write; a malformed second vector cannot cause partial output.
         for (i, colors) in frame.iter().enumerate() {
@@ -576,11 +655,27 @@ impl State {
                         sdk.colors_guarded(i, &colors, first, || {
                             check(c)?;
                             require_backend(backend)?;
-                            spatial.guard_write(&|| check(c).is_err())?;
+                            if let Some(album) = album.as_ref() {
+                                album.guard_write(&|| check(c).is_err())?;
+                            } else if let Some(spatial) = spatial.as_mut() {
+                                spatial.guard_write(&|| check(c).is_err())?;
+                            } else {
+                                return Err(Error::other("Spatial source no longer active"));
+                            }
                             check(c)
                         })
                     });
                 if let Err(e) = result {
+                    if album.is_some() && album_runtime::waiting_error(&e) {
+                        // Art epoch changed during descriptor/backend checks. Stop this group immediately;
+                        // never send the remaining stale vectors. Prior packets may have completed.
+                        self.snapshot.album_waiting = true;
+                        self.snapshot.album_palette = None;
+                        self.snapshot.spatial_sent_fps = None;
+                        self.spatial_last_sent = Some(Instant::now());
+                        self.snapshot.message="Track changed; waiting for fresh same-session cover. In-flight result may be partial; no further stale writes.".into();
+                        return Ok(());
+                    }
                     let earlier = (0..2)
                         .filter(|&j| sent[j])
                         .map(|j| TARGET_NAMES[j])
@@ -596,6 +691,14 @@ impl State {
             } else if frame[i].is_some() {
                 return Err(Error::other("Unexpected spatial target vector"));
             }
+        }
+        if palette.is_some() {
+            self.snapshot.album_palette = palette;
+            if self.snapshot.album_waiting {
+                self.snapshot.message =
+                    "Fresh cover verified in the same playing Spotify session; crossfading.".into();
+            }
+            self.snapshot.album_waiting = false;
         }
         if sent.into_iter().any(|v| v) {
             let now = Instant::now();
@@ -680,7 +783,7 @@ impl State {
     }
     fn tick(&mut self, first: bool, c: &Cancel) -> io::Result<()> {
         check(c)?;
-        if self.spatial.is_some() {
+        if self.spatial.is_some() || self.album.is_some() {
             return self.tick_spatial(c);
         }
         let Some(start) = self.start else {
@@ -781,7 +884,7 @@ fn run(
     let mut monitor = Instant::now();
     let mut active_token = 0;
     loop {
-        let r = if s.snapshot.screen_ambience_active {
+        let r = if s.snapshot.screen_ambience_active || s.snapshot.album_ambience_active {
             rx.recv_timeout(Duration::from_millis(200))
         } else if s.snapshot.active {
             rx.recv_timeout(Duration::from_millis(100))
@@ -799,7 +902,8 @@ fn run(
                 let was_connect = matches!(&cmd, Command::Connect(_));
                 let applied = if let Command::Apply(p)
                 | Command::ApplyScreenAmbience(p)
-                | Command::ApplySpatialAmbience(p, _) = &cmd
+                | Command::ApplySpatialAmbience(p, _)
+                | Command::ApplyAlbumAmbience(p, _) = &cmd
                 {
                     Some(*p)
                 } else {
@@ -843,7 +947,8 @@ fn run(
                     s.snapshot.message = "Stopped; last light color may remain".into();
                 } else if s.snapshot.active {
                     if let Err(e) = s.tick(false, &gate).and_then(|_| check(&gate)) {
-                        let screen = s.snapshot.screen_ambience_active;
+                        let screen =
+                            s.snapshot.screen_ambience_active || s.snapshot.album_ambience_active;
                         s.stop();
                         if screen {
                             s.invalidate_target_geometry(s.profile);
@@ -851,7 +956,7 @@ fn run(
                                 if s.profile.selected(i) {
                                     lost(
                                         &mut s.snapshot.devices[i],
-                                        "Screen Ambience interrupted; scan again before applying",
+                                        "Ambience interrupted; scan again before applying",
                                     );
                                 }
                             }
@@ -970,4 +1075,33 @@ fn screen_command_is_explicit_and_usb_only() {
         worker.snapshot().target_capabilities(4),
         (false, false, false)
     );
+}
+
+#[test]
+fn album_requires_separate_command_and_approved_usb() {
+    let worker = Controller::spawn(None).unwrap();
+    let p = Profile {
+        effect: ALBUM_AMBIENCE,
+        level: 40,
+        ..Default::default()
+    };
+    assert!(worker.submit(Command::Apply(p)).is_err());
+    assert!(worker.submit(Command::ApplyScreenAmbience(p)).is_err());
+    let empty = SpatialPlan {
+        devices: vec![],
+        fps: 30,
+    };
+    assert!(
+        worker
+            .submit(Command::ApplySpatialAmbience(p, empty.clone()))
+            .is_err()
+    );
+    assert!(
+        worker
+            .submit(Command::ApplyAlbumAmbience(p, empty))
+            .is_err()
+    );
+    assert!(!worker.snapshot().album_ambience_active);
+    assert!(Profile { target: 3, ..p }.validate().is_err());
+    assert!(Profile { level: 71, ..p }.validate().is_err());
 }

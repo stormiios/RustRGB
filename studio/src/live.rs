@@ -1,5 +1,5 @@
 //! Explicit real-mode UI adapter. Never constructed in default preview.
-use rustrgb::{Command, Controller, DeviceState, Profile, Snapshot, SpatialPlan};
+use rustrgb::{ALBUM_AMBIENCE, Command, Controller, DeviceState, Profile, Snapshot, SpatialPlan};
 use std::path::PathBuf;
 pub struct Live {
     controller: Option<Controller>,
@@ -52,6 +52,7 @@ impl Live {
                 || s.active != self.snapshot.active
                 || s.screen_ambience_active != self.snapshot.screen_ambience_active
                 || s.spatial_active != self.snapshot.spatial_active
+                || s.album_ambience_active != self.snapshot.album_ambience_active
             {
                 self.feedback = s.message.clone();
             }
@@ -64,6 +65,7 @@ impl Live {
             && !self.snapshot.busy
             && !self.snapshot.active
             && !self.snapshot.screen_ambience_active
+            && !self.snapshot.album_ambience_active
         {
             self.close_ready = true;
         }
@@ -106,7 +108,9 @@ impl Live {
         self.pending_spatial = None;
         if let Some(c) = &self.controller {
             c.stop();
-            self.feedback = if self.snapshot.screen_ambience_active {
+            self.feedback = if self.snapshot.album_ambience_active {
+                "Stopp forespurt. Lokal medielesing og lysstrom stanser; siste farge kan bli staende.".into()
+            } else if self.snapshot.screen_ambience_active {
                 "Stopp forespurt. Skjermlesing og lysstrøm stanser; siste farge kan bli stående."
                     .into()
             } else {
@@ -119,11 +123,15 @@ impl Live {
             self.closing = true;
             self.stop();
         }
-        if !self.snapshot.busy && !self.snapshot.active && !self.snapshot.screen_ambience_active {
+        if !self.snapshot.busy
+            && !self.snapshot.active
+            && !self.snapshot.screen_ambience_active
+            && !self.snapshot.album_ambience_active
+        {
             self.close_ready = true;
         }
     }
-    pub fn can_apply(&self, p: Profile) -> bool {
+    fn can_apply_base(&self, p: Profile) -> bool {
         let (color, brightness, effects) = self.snapshot.target_capabilities(p.target);
         let requires_usb = matches!(p.target, 0 | 1 | 3 | 4);
         self.idle()
@@ -132,7 +140,26 @@ impl Live {
             && brightness
             && (p.effect == 0 || effects)
             && (!requires_usb || self.snapshot.attached)
-            && (p.effect != 4 || matches!(p.target, 0 | 1 | 4))
+            && (!matches!(p.effect, 4 | ALBUM_AMBIENCE) || matches!(p.target, 0 | 1 | 4))
+    }
+    pub fn can_apply(&self, p: Profile) -> bool {
+        p.effect != ALBUM_AMBIENCE && self.can_apply_base(p)
+    }
+    pub fn can_apply_album(&self, p: Profile, plan: &SpatialPlan) -> bool {
+        p.effect == ALBUM_AMBIENCE
+            && self.can_apply_base(p)
+            && plan.validate(p, &self.snapshot.spatial_geometry).is_ok()
+    }
+    pub fn ask_album_apply(&mut self, p: Profile, plan: SpatialPlan) {
+        self.pending = None;
+        self.pending_spatial = None;
+        if self.can_apply_album(p, &plan) {
+            self.pending = Some(p);
+            self.pending_spatial = Some(plan);
+        } else {
+            self.feedback =
+                "Album Ambience krever kalibrert USB-kart og lysstyrke maks 70%.".into();
+        }
     }
     pub fn ask_apply(&mut self, p: Profile) {
         // Copy exact draft to confirmation. No I/O on opening modal.
@@ -166,7 +193,9 @@ impl Live {
         let spatial = self.pending_spatial.take();
         self.poll();
         if let Some(plan) = spatial {
-            if self.can_apply_spatial(p, &plan) {
+            if self.can_apply_album(p, &plan) {
+                self.submit(Command::ApplyAlbumAmbience(p, plan));
+            } else if self.can_apply_spatial(p, &plan) {
                 self.submit(Command::ApplySpatialAmbience(p, plan));
             } else {
                 self.feedback =

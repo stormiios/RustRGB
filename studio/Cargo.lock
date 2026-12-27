@@ -1324,6 +1324,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2250,7 +2252,9 @@ dependencies = [
 name = "rustrgb"
 version = "0.1.0"
 dependencies = [
+ "image",
  "serde_json",
+ "windows",
  "windows-sys 0.52.0",
 ]
 
